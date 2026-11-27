@@ -22,7 +22,7 @@ export interface ControlPlaneRunReport {
 }
 
 export interface StructuredReviewReport {
-  provider: "GITHUB" | "AZURE_DEVOPS";
+  provider: "GITHUB" | "AZURE_DEVOPS" | "GITLAB";
   repositoryId: string;
   prNumber: number;
   revision: string;
@@ -41,7 +41,7 @@ export interface StructuredReviewReport {
 }
 
 export async function reportPrState(report: {
-  provider: "GITHUB" | "AZURE_DEVOPS"; repositoryId: string; prNumber: number;
+  provider: "GITHUB" | "AZURE_DEVOPS" | "GITLAB"; repositoryId: string; prNumber: number;
   state: string; mergedAt: string | null;
 }): Promise<boolean> {
   const platformUrl = process.env.PLATFORM_URL;
@@ -346,4 +346,99 @@ export async function getAzureDevOpsToken(): Promise<{
   });
 
   return inflightAzureToken;
+}
+
+// ── Fresh GitLab token from the Control Plane ──
+//
+// GitLab OAuth access tokens always expire (~2h) and cannot be made
+// non-expiring, so the static GITLAB_TOKEN env pushed at webhook-creation
+// time is only a fallback. The Control Plane credentials endpoint returns a
+// freshly validated/refreshed token (plus the instance base URL) per request.
+
+const GITLAB_TOKEN_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedGitLabToken: {
+  token: string;
+  baseUrl: string;
+  fetchedAt: number;
+} | null = null;
+let inflightGitLabToken: Promise<{ token: string; baseUrl: string } | null> | null =
+  null;
+
+function gitlabBaseUrlFromEnv(): string {
+  return (process.env.GITLAB_URL || "https://gitlab.com")
+    .trim()
+    .replace(/\/+$/, "");
+}
+
+async function fetchGitLabTokenFromControlPlane(): Promise<{
+  token: string;
+  baseUrl: string;
+} | null> {
+  const platformUrl = process.env.PLATFORM_URL;
+  const projectId = process.env.PROJECT_ID;
+  const secret = process.env.WEBHOOK_SECRET;
+  if (!platformUrl || !projectId || !secret) return null;
+
+  try {
+    const res = await fetch(
+      `${platformUrl.replace(/\/$/, "")}/api/data-plane/credentials`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId, webhookSecret: secret }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      // 409 gitlab_not_connected = owner must reconnect; other statuses are
+      // transient (429/5xx) — either way we fall back to the static token.
+      console.error(`[control-plane] gitlab credentials failed: ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    if (!data.token || typeof data.token !== "string") return null;
+    return {
+      token: data.token,
+      baseUrl:
+        typeof data.gitlabUrl === "string" && data.gitlabUrl
+          ? data.gitlabUrl.replace(/\/+$/, "")
+          : gitlabBaseUrlFromEnv(),
+    };
+  } catch (error) {
+    console.error("[control-plane] gitlab credentials error:", error);
+    return null;
+  }
+}
+
+/**
+ * GitLab access token + instance base URL for MR reviews. Prefers a
+ * freshly-refreshed token from the Control Plane; falls back to the static
+ * GITLAB_TOKEN env for old setups or when the Control Plane is unreachable.
+ * Never logs the token.
+ */
+export async function getGitLabToken(): Promise<{
+  token: string;
+  baseUrl: string;
+} | null> {
+  if (
+    cachedGitLabToken &&
+    Date.now() - cachedGitLabToken.fetchedAt < GITLAB_TOKEN_CACHE_TTL_MS
+  ) {
+    return { token: cachedGitLabToken.token, baseUrl: cachedGitLabToken.baseUrl };
+  }
+  if (inflightGitLabToken) return inflightGitLabToken;
+
+  inflightGitLabToken = (async () => {
+    const fresh = await fetchGitLabTokenFromControlPlane();
+    if (fresh) {
+      cachedGitLabToken = { ...fresh, fetchedAt: Date.now() };
+      return fresh;
+    }
+    const envToken = process.env.GITLAB_TOKEN || null;
+    return envToken ? { token: envToken, baseUrl: gitlabBaseUrlFromEnv() } : null;
+  })().finally(() => {
+    inflightGitLabToken = null;
+  });
+
+  return inflightGitLabToken;
 }
