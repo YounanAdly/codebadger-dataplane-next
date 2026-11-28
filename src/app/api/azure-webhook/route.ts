@@ -4,6 +4,7 @@ import { scanDiff, parseUnifiedDiffFiles } from "@/lib/reviewer-core/rules-scann
 import { runAIReview } from "@/lib/reviewer-core/ai-review";
 import { isGeneratedFile } from "@/lib/reviewer-core/platform-detector";
 import { createUnifiedFileDiff } from "@/lib/reviewer-core/unified-diff";
+import { MAX_REVIEW_DIFF_CHARS } from "@/lib/reviewer-core/review-limits";
 import {
   isProjectRulePath,
   MAX_PROJECT_RULE_FILE_BYTES,
@@ -43,6 +44,18 @@ const ENABLED_BRANCHES = (process.env.ENABLED_BRANCHES || "main,development")
   .split(",")
   .map((b) => b.trim())
   .filter(Boolean);
+
+type DiffCoverage = {
+  changeEntries: number;
+  candidateFiles: number;
+  includedFiles: number;
+  skippedByBudget: number;
+  skippedByFileCap: number;
+  failedFiles: number;
+  binaryFiles: number;
+  candidateDiffChars: number;
+  includedDiffChars: number;
+};
 
 function renderComment(f: any) {
   const icons: Record<string, string> = { critical: "🛑", high: "⚠️", medium: "🟡", low: "🔵", info: "ℹ️" };
@@ -186,7 +199,17 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
   );
   const iters = iterations.value || [];
   const latest = iters[iters.length - 1];
-  if (!latest) return { diff: "", projectRules: [] as ProjectRuleFile[] };
+  if (!latest) {
+    return {
+      diff: "",
+      projectRules: [] as ProjectRuleFile[],
+      coverage: {
+        changeEntries: 0, candidateFiles: 0, includedFiles: 0,
+        skippedByBudget: 0, skippedByFileCap: 0, failedFiles: 0, binaryFiles: 0,
+        candidateDiffChars: 0, includedDiffChars: 0,
+      },
+    };
+  }
 
   const iterationId = latest.id;
   const headCommit = latest.sourceRefCommit?.commitId;
@@ -219,12 +242,13 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
     .filter((change) => !isGeneratedFile(change.item.path));
   const preFilteredCount = entries.length - fileEntries.length;
   const selectedEntries = fileEntries.slice(0, maxChangedFiles);
+  const skippedByFileCap = fileEntries.length - selectedEntries.length;
   if (fileEntries.length > selectedEntries.length) {
     console.warn(`[azure-webhook] change list capped at ${maxChangedFiles} of ${fileEntries.length} files`);
   }
 
   const maxFileBytes = 100_000;
-  const maxDiffChars = 180_000;
+  const maxDiffChars = MAX_REVIEW_DIFF_CHARS;
   const binaryPath = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|7z|ttf|otf|woff2?|mp4|mov|bin)$/i;
 
   async function fetchItemText(
@@ -256,6 +280,7 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
   const fileDiffs = new Array<string>(selectedEntries.length);
   let cursor = 0;
   let failedFiles = 0;
+  let binaryFiles = 0;
   await Promise.all(Array.from({ length: Math.min(8, selectedEntries.length) }, async () => {
     while (true) {
       const index = cursor++;
@@ -263,7 +288,10 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
       const change = selectedEntries[index];
       const path = String(change.item.path);
       const changeType = String(change.changeType || "").toLowerCase();
-      if (binaryPath.test(path)) continue;
+      if (binaryPath.test(path)) {
+        binaryFiles++;
+        continue;
+      }
 
       const isAdd = changeType.includes("add") || changeType.includes("undelete");
       const isDelete = changeType.includes("delete");
@@ -302,8 +330,12 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
   const out: string[] = [];
   let diffChars = 0;
   let budgetSkipped = 0;
+  let candidateDiffChars = 0;
+  let candidateFiles = 0;
   for (const diff of fileDiffs) {
     if (!diff) continue;
+    candidateFiles++;
+    candidateDiffChars += diff.length;
     if (diffChars + diff.length > maxDiffChars) {
       budgetSkipped++;
       continue;
@@ -312,9 +344,30 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
     diffChars += diff.length;
   }
 
+  const coverage: DiffCoverage = {
+    changeEntries: fileEntries.length,
+    candidateFiles,
+    includedFiles: out.length,
+    skippedByBudget: budgetSkipped,
+    skippedByFileCap,
+    failedFiles,
+    binaryFiles,
+    candidateDiffChars,
+    includedDiffChars: diffChars,
+  };
   console.info(
-    `[azure-webhook] diff built: included=${out.length}/${fileEntries.length} chars=${diffChars} preFiltered=${preFilteredCount} failed=${failedFiles} budgetSkipped=${budgetSkipped}`
+    "[azure-webhook] diff built: included=" + out.length + "/" + candidateFiles +
+    " candidateFiles=" + candidateFiles + " entries=" + fileEntries.length +
+    " chars=" + diffChars + "/" + candidateDiffChars + " preFiltered=" + preFilteredCount +
+    " failed=" + failedFiles + " binary=" + binaryFiles + " budgetSkipped=" + budgetSkipped +
+    " fileCapSkipped=" + skippedByFileCap + " limit=" + maxDiffChars
   );
+  if (budgetSkipped || skippedByFileCap || failedFiles) {
+    console.warn(
+      "[azure-webhook] partial review input: omittedByBudget=" + budgetSkipped +
+      " omittedByFileCap=" + skippedByFileCap + " unavailable=" + failedFiles
+    );
+  }
 
   // Load repository-owned review guidance from the exact source commit under
   // review. These files are independent of the PR diff, so fetch the folder
@@ -373,7 +426,7 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
   console.info(
     `[azure-webhook] project rules loaded: ${projectRules.length}/${MAX_PROJECT_RULE_FILES} from ${PROJECT_RULES_DIR} at ${headCommit.slice(0, 8)}`
   );
-  return { diff: out.join("\n"), projectRules };
+  return { diff: out.join("\n"), projectRules, coverage };
 }
 
 async function postPrThread(project: string, repoId: string, prId: string, { content, filePath, line, endLine }: { content: string; filePath?: string; line?: number; endLine?: number }) {
@@ -665,7 +718,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const { diff, projectRules } = await getPullRequestDiff(project, repoId, prId);
+    const { diff, projectRules, coverage } = await getPullRequestDiff(project, repoId, prId);
 
     const scannerFindings = scanDiff(parseUnifiedDiffFiles(diff));
     const aiResult = await runAIReview(diff, {
@@ -748,6 +801,18 @@ export async function POST(req: NextRequest) {
       `|:--|:--:|`,
       severityRows,
     ];
+
+    if (coverage.skippedByBudget || coverage.skippedByFileCap || coverage.failedFiles) {
+      summaryLines.push(
+        "",
+        "> ⚠️ **Partial review input:** AI received diffs for " + coverage.includedFiles +
+        " of " + coverage.candidateFiles + " readable changed files (" +
+        coverage.includedDiffChars.toLocaleString() + " of " +
+        coverage.candidateDiffChars.toLocaleString() + " diff characters). Omitted by size limit: " +
+        coverage.skippedByBudget + "; omitted by file limit: " +
+        coverage.skippedByFileCap + "; unavailable: " + coverage.failedFiles + "."
+      );
+    }
 
     if (allFindings.length && categoriesSection) {
       summaryLines.push(``, `**By category:** ${categoriesSection}`);

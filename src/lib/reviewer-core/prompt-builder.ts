@@ -10,6 +10,7 @@
  */
 import type { Platform, PlatformDetectionResult } from "./platform-detector.ts";
 import type { RepoReviewConfig } from "./rule-loader";
+import { MAX_REVIEW_DIFF_CHARS } from "./review-limits.ts";
 
 const SEVERITY_GUIDE = `- **critical**: exploitable vulnerabilities, hardcoded secrets, data loss, crashes on main paths.
 - **high**: broken behavior, missing auth/validation, resource leaks, missing error handling.
@@ -30,8 +31,6 @@ export interface ReviewPromptInput {
   companyName: string;
 }
 
-const MAX_DIFF_CHARS = 150_000;
-
 /** Sanitize untrusted repository-provided text against prompt injection. */
 export function sanitizeUntrusted(text: string): string {
   return text
@@ -47,6 +46,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): {
   userPrompt: string;
 } {
   const { detection, rules, ruleFiles, repoConfig, repoContext, pr, diff, companyName } = input;
+  const reviewDiff = diff.slice(0, MAX_REVIEW_DIFF_CHARS);
   const platformNames = detection.platforms.map((p) => p.name).join(", ") || "generic";
 
   const platformsSection = detection.platforms
@@ -128,7 +128,7 @@ When a project rule applies, cite its .ai-review/ source path in ruleRef and exp
 
 ## PULL-REQUEST CHANGES (unified diff)
 \`\`\`diff
-${diff.slice(0, MAX_DIFF_CHARS)}
+${reviewDiff}
 \`\`\`
 
 Review every changed file against the rulebook. Line numbers refer to the RIGHT side (new file). Prefer high-signal findings only.`;
