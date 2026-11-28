@@ -17,6 +17,7 @@ import type { ProjectRuleFile } from "./project-rules.ts";
 import { withGeminiModel } from "./gemini-model.ts";
 import { fetchWithRetries } from "./provider-request.ts";
 import { allProvidersFailed } from "./provider-errors.ts";
+import { MAX_REVIEW_BATCH_DIFF_CHARS, MAX_REVIEW_TOTAL_DIFF_CHARS } from "./review-limits.ts";
 
 // ── AI provider chain ────────────────────────────────────────────────────────
 // Reviews try the primary provider (AI_PROVIDER, default gemini) first; if its
@@ -29,6 +30,50 @@ interface AiPrompt {
   system: string;
   user: string;
   trace?: ReviewTraceContext;
+  batchIndex?: number;
+  batchCount?: number;
+}
+
+interface ReviewBatch {
+  diff: string;
+  fileCount: number;
+}
+
+function splitReviewBatches(diff: string): ReviewBatch[] {
+  const files = parseUnifiedDiffFiles(diff);
+  if (files.length === 0) return [{ diff, fileCount: 0 }];
+
+  const batches: ReviewBatch[] = [];
+  let current: string[] = [];
+  let currentChars = 0;
+
+  const flush = () => {
+    if (current.length === 0) return;
+    batches.push({ diff: current.join("\n"), fileCount: current.length });
+    current = [];
+    currentChars = 0;
+  };
+
+  for (const file of files) {
+    const fileDiff = file.diff;
+    const separatorChars = current.length > 0 ? 1 : 0;
+    if (current.length > 0 && currentChars + separatorChars + fileDiff.length > MAX_REVIEW_BATCH_DIFF_CHARS) {
+      flush();
+    }
+
+    if (fileDiff.length > MAX_REVIEW_BATCH_DIFF_CHARS) {
+      flush();
+      batches.push({ diff: fileDiff, fileCount: 1 });
+      console.warn(`[review] oversized changed file placed in its own batch: ${file.path} (${fileDiff.length} chars)`);
+      continue;
+    }
+
+    current.push(fileDiff);
+    currentChars += (current.length > 1 ? 1 : 0) + fileDiff.length;
+  }
+
+  flush();
+  return batches;
 }
 
 export interface ReviewTraceContext {
@@ -103,7 +148,14 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
                 contents: [{ role: "user", parts: [{ text: p.user }] }],
                 generationConfig: {
                   temperature: 0.1,
-                  maxOutputTokens: 8192,
+                  maxOutputTokens: model.toLowerCase().startsWith("gemini-3") ? 32768 : 8192,
+                  ...(model.toLowerCase().startsWith("gemini-3")
+                    ? {
+                        thinkingConfig: {
+                          thinkingLevel: model.toLowerCase() === "gemini-3.6-flash" ? "MINIMAL" : "LOW",
+                        },
+                      }
+                    : {}),
                   responseMimeType: "application/json",
                 },
               }),
@@ -125,12 +177,14 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
           .map((part: any) => part.text)
           .join("\n");
         console.info(
-          `[ai] usage provider=${name} model=${data.modelVersion || model} finish=${candidate?.finishReason || "unknown"} prompt=${usage.promptTokenCount ?? "?"} output=${usage.candidatesTokenCount ?? "?"} thoughts=${usage.thoughtsTokenCount ?? "?"} total=${usage.totalTokenCount ?? "?"}`
+          `[ai] usage batch=${p.batchIndex ?? 1}/${p.batchCount ?? 1} provider=${name} model=${data.modelVersion || model} finish=${candidate?.finishReason || "unknown"} prompt=${usage.promptTokenCount ?? "?"} output=${usage.candidatesTokenCount ?? "?"} thoughts=${usage.thoughtsTokenCount ?? "?"} total=${usage.totalTokenCount ?? "?"}`
         );
         aiDebugLog({
           event: "provider_usage",
           traceId: p.trace?.traceId ?? null,
           reviewFingerprint: p.trace?.reviewFingerprint ?? null,
+          batchIndex: p.batchIndex ?? null,
+          batchCount: p.batchCount ?? null,
           provider: name,
           model: data.modelVersion || model,
           responseId: data.responseId || null,
@@ -241,6 +295,8 @@ async function callAiReview(p: AiPrompt): Promise<{ text: string; provider: stri
     event: "provider_chain_selected",
     traceId: p.trace?.traceId ?? null,
     reviewFingerprint: p.trace?.reviewFingerprint ?? null,
+    batchIndex: p.batchIndex ?? null,
+    batchCount: p.batchCount ?? null,
     providers: chain,
   });
   if (chain.length === 0) {
@@ -261,6 +317,8 @@ async function callAiReview(p: AiPrompt): Promise<{ text: string; provider: stri
         event: "provider_failed",
         traceId: p.trace?.traceId ?? null,
         reviewFingerprint: p.trace?.reviewFingerprint ?? null,
+        batchIndex: p.batchIndex ?? null,
+        batchCount: p.batchCount ?? null,
         provider: name,
         status: status ?? null,
         errorName: error instanceof Error ? error.name : "UnknownError",
@@ -303,47 +361,90 @@ export async function runAIReview(
   const repoConfig = loadRepositoryConfig(repoRoot);
   const ruleBundle = loadRuleBundle(repoRoot, detection, repoConfig, filePaths, projectRules);
 
-  // 3. Build the deterministic review prompt.
-  const { systemPrompt, userPrompt } = buildReviewPrompt({
-    detection,
-    rules: ruleBundle.text,
-    ruleFiles: [...ruleBundle.commonRuleFiles, ...ruleBundle.platformRuleFiles, ...ruleBundle.repoRuleFiles],
-    repoConfig,
-    pr,
-    diff,
-    companyName: COMPANY_NAME,
-  });
+  if (diff.length > MAX_REVIEW_TOTAL_DIFF_CHARS) {
+    throw new Error(
+      `Pull request diff exceeds the ${MAX_REVIEW_TOTAL_DIFF_CHARS}-character review limit; refusing to silently truncate it.`
+    );
+  }
 
-  aiDebugLog({
-    event: "prompt_built",
-    traceId: trace?.traceId ?? null,
-    reviewFingerprint: trace?.reviewFingerprint ?? null,
-    diffChars: diff.length,
-    systemPromptChars: systemPrompt.length,
-    userPromptChars: userPrompt.length,
-    totalPromptChars: systemPrompt.length + userPrompt.length,
-    rulesChars: ruleBundle.text.length,
-    ruleFileCount: ruleBundle.commonRuleFiles.length + ruleBundle.platformRuleFiles.length + ruleBundle.repoRuleFiles.length,
-  });
+  const batches = splitReviewBatches(diff);
+  const ruleFiles = [...ruleBundle.commonRuleFiles, ...ruleBundle.platformRuleFiles, ...ruleBundle.repoRuleFiles];
+  console.info(
+    `[review] AI input split into ${batches.length} sequential batch(es): files=${filePaths.length} chars=${diff.length} targetBatchChars=${MAX_REVIEW_BATCH_DIFF_CHARS}`
+  );
 
-  // 4. Call the AI review engine through the provider chain (primary provider
-  //    first, then fallbacks on missing keys / exhausted quota / transient 5xx).
-  const { text, provider } = await callAiReview({
-    system: systemPrompt,
-    user: userPrompt,
-    trace,
-  });
-  console.log(`[ai] review generated via "${provider}"`);
+  const batchResults: Array<{
+    summary: string;
+    verdict: string;
+    prTitle?: string;
+    findings: any[];
+  }> = [];
 
-  const parsed = parseAiReviewResponse(text);
+  // Keep calls sequential: one bounded request at a time avoids a burst of
+  // Gemini traffic and all findings are collected before the PR is updated.
+  for (let index = 0; index < batches.length; index++) {
+    const batch = batches[index];
+    const { systemPrompt, userPrompt } = buildReviewPrompt({
+      detection,
+      rules: ruleBundle.text,
+      ruleFiles,
+      repoConfig,
+      pr,
+      diff: batch.diff,
+      companyName: COMPANY_NAME,
+    });
 
-  // 5. Validate and normalize findings: tag platform, drop generated files,
-  //    deduplicate identical findings across platforms.
-  const findings = normalizeFindings(parsed.findings || [], detection.platforms);
+    aiDebugLog({
+      event: "prompt_built",
+      traceId: trace?.traceId ?? null,
+      reviewFingerprint: trace?.reviewFingerprint ?? null,
+      batchIndex: index + 1,
+      batchCount: batches.length,
+      batchFiles: batch.fileCount,
+      diffChars: batch.diff.length,
+      systemPromptChars: systemPrompt.length,
+      userPromptChars: userPrompt.length,
+      totalPromptChars: systemPrompt.length + userPrompt.length,
+      rulesChars: ruleBundle.text.length,
+      ruleFileCount: ruleFiles.length,
+    });
 
-  console.log(`[review] AI review finished in ${Date.now() - startedAt}ms — findings: ${findings.length}`);
+    try {
+      const { text, provider } = await callAiReview({
+        system: systemPrompt,
+        user: userPrompt,
+        trace,
+        batchIndex: index + 1,
+        batchCount: batches.length,
+      });
+      const parsed = parseAiReviewResponse(text);
+      const findings = normalizeFindings(parsed.findings || [], detection.platforms);
+      batchResults.push({ ...parsed, findings });
+      console.info(
+        `[review] AI batch ${index + 1}/${batches.length} completed via "${provider}": files=${batch.fileCount} findings=${findings.length}`
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`AI review batch ${index + 1}/${batches.length} failed: ${message}`, { cause: error });
+    }
+  }
+
+  const findings = normalizeFindings(batchResults.flatMap((result) => result.findings), detection.platforms);
+  const verdict = batchResults.some((result) => result.verdict === "request_changes")
+    ? "request_changes"
+    : batchResults.some((result) => result.verdict === "comment")
+      ? "comment"
+      : "approve";
+  const firstSuggestedTitle = batchResults.find((result) => typeof result.prTitle === "string" && result.prTitle.trim())?.prTitle;
+  const summary = batches.length === 1
+    ? batchResults[0]?.summary || ""
+    : `Reviewed ${filePaths.length} readable changed file(s) across ${batches.length} sequential AI batches. Findings below are consolidated across all batches.`;
+
+  console.log(`[review] AI review finished in ${Date.now() - startedAt}ms — batches: ${batches.length}, findings: ${findings.length}`);
   return {
-    ...parsed,
+    summary,
+    verdict,
+    prTitle: firstSuggestedTitle,
     findings,
     platform: detection.primary,
     platforms: detection.platforms,

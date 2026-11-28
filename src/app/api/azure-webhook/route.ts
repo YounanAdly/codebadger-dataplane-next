@@ -4,7 +4,7 @@ import { scanDiff, parseUnifiedDiffFiles } from "@/lib/reviewer-core/rules-scann
 import { runAIReview } from "@/lib/reviewer-core/ai-review";
 import { isGeneratedFile } from "@/lib/reviewer-core/platform-detector";
 import { createUnifiedFileDiff } from "@/lib/reviewer-core/unified-diff";
-import { MAX_REVIEW_DIFF_CHARS } from "@/lib/reviewer-core/review-limits";
+import { MAX_REVIEW_TOTAL_DIFF_CHARS } from "@/lib/reviewer-core/review-limits";
 import {
   isProjectRulePath,
   MAX_PROJECT_RULE_FILE_BYTES,
@@ -248,7 +248,7 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
   }
 
   const maxFileBytes = 100_000;
-  const maxDiffChars = MAX_REVIEW_DIFF_CHARS;
+  const maxDiffChars = MAX_REVIEW_TOTAL_DIFF_CHARS;
   const binaryPath = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|7z|ttf|otf|woff2?|mp4|mov|bin)$/i;
 
   async function fetchItemText(
