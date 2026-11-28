@@ -26,6 +26,8 @@ export interface StructuredReviewReport {
   repositoryId: string;
   prNumber: number;
   revision: string;
+  /** Review-config hash — must match the claim-time canonical identity. */
+  configHash?: string | null;
   eventType: string;
   verdict: string;
   durationMs: number;
@@ -156,6 +158,8 @@ export async function reportRun(report: ControlPlaneRunReport): Promise<void> {
       }),
       signal: AbortSignal.timeout(10000),
     });
+
+
 
     if (!res.ok) {
       console.error(
@@ -441,4 +445,367 @@ export async function getGitLabToken(): Promise<{
   });
 
   return inflightGitLabToken;
+}
+
+// ── Durable review-job lifecycle (V5.1) ─────────────────────────────────────
+// Essential calls (claim/renew/publish intent) surface failures to the
+// caller; telemetry calls are best-effort and never break a review.
+
+export type ReviewJobProvider = "GITHUB" | "GITLAB" | "AZURE_DEVOPS";
+
+export interface ReviewJobRegistration {
+  provider: ReviewJobProvider;
+  repositoryId: string;
+  prNumber: number;
+  provisionalRevision: string;
+  eventType: string;
+  traceId?: string | null;
+  jobPayload?: Record<string, unknown> | null;
+}
+
+export interface ReviewJobClaim {
+  claimed: boolean;
+  runId?: string;
+  reason?: string;
+  duplicate?: boolean;
+  resumed?: boolean;
+  leaseToken?: string;
+  leaseEpoch?: number;
+  leaseTtlMs?: number;
+  run?: {
+    provider: string | null;
+    repositoryId: string | null;
+    prNumber: number | null;
+    eventType: string;
+    revision: string | null;
+    jobPayload: Record<string, unknown> | null;
+    traceId: string | null;
+  };
+}
+
+export interface CanonicalIdentityPayload {
+  revisionFingerprint: string;
+  configHash: string;
+  externalEventId: string;
+  reviewedHeadSha?: string | null;
+  reviewedBaseSha?: string | null;
+  reviewedStartSha?: string | null;
+  reviewedIterationId?: number | null;
+}
+
+function cpUrl(path: string): string | null {
+  const platformUrl = process.env.PLATFORM_URL;
+  const projectId = process.env.PROJECT_ID;
+  const secret = process.env.WEBHOOK_SECRET;
+  if (!platformUrl || !projectId || !secret) return null;
+  return `${platformUrl.replace(/\/$/, "")}${path}`;
+}
+
+function cpHeaders(): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    "x-project-id": process.env.PROJECT_ID || "",
+    authorization: `Bearer ${process.env.WEBHOOK_SECRET || ""}`,
+  };
+}
+
+/** Durable registration — MUST succeed before the webhook acknowledges. */
+export async function registerReviewJob(spec: ReviewJobRegistration): Promise<{ queued: boolean; runId: string; existed: boolean; pendingUpdate: boolean } | null> {
+  const url = cpUrl("/api/ingest/review-jobs/register");
+  if (!url) return null;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(spec),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`review-jobs/register failed: ${res.status} ${(await res.text().catch(() => "")).slice(0, 300)}`);
+  }
+  return res.json();
+}
+
+export async function claimReviewJob(payload: {
+  runId: string;
+  leaseToken?: string | null;
+  providerVerified: boolean;
+  traceId?: string | null;
+  canonical?: CanonicalIdentityPayload;
+}): Promise<ReviewJobClaim> {
+  const url = cpUrl("/api/ingest/review-jobs/claim");
+  if (!url) throw new Error("control plane not configured");
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  const data = await res.json().catch(() => ({ claimed: false, reason: "invalid_response" }));
+  if (!res.ok && res.status !== 409) {
+    throw Object.assign(new Error(`review-jobs/claim failed: ${res.status}`), { status: res.status });
+  }
+  return data as ReviewJobClaim;
+}
+
+export async function claimNextReviewJob(): Promise<ReviewJobClaim> {
+  const url = cpUrl("/api/ingest/review-jobs/claim-next");
+  if (!url) return { claimed: false, reason: "not_configured" };
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify({}),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) return { claimed: false, reason: `http_${res.status}` };
+  return res.json();
+}
+
+export async function renewLease(lease: { runId: string; leaseToken: string; leaseEpoch: number }): Promise<{ owned: boolean; reason?: string; leaseTtlMs?: number }> {
+  const url = cpUrl("/api/ingest/review-jobs/renew");
+  if (!url) return { owned: true, reason: "not_configured" };
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(lease),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = await res.json().catch(() => ({ owned: false, reason: "invalid_response" }));
+  return data as { owned: boolean; reason?: string; leaseTtlMs?: number };
+}
+
+export async function supersedeRun(lease: { runId: string; leaseToken: string; leaseEpoch: number }, reason: string): Promise<boolean> {
+  const url = cpUrl("/api/ingest/review-jobs/supersede");
+  if (!url) return false;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify({ ...lease, reason }),
+    signal: AbortSignal.timeout(8000),
+  });
+  return res.ok;
+}
+
+export interface PublishIntentResult {
+  granted: boolean;
+  reason?: string;
+  holderRunId?: string;
+  reconcileRequired?: boolean;
+  stolenFrom?: string;
+}
+
+export async function acquirePublishIntent(lease: { runId: string; leaseToken: string; leaseEpoch: number }): Promise<PublishIntentResult> {
+  const url = cpUrl("/api/ingest/review-jobs/publish-intent");
+  if (!url) return { granted: true, reason: "not_configured" };
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(lease),
+    signal: AbortSignal.timeout(10000),
+  });
+  const data = await res.json().catch(() => ({ granted: false, reason: "invalid_response" }));
+  return data as PublishIntentResult;
+}
+
+/** Owner lease or successor (live lease on the same PR) resolving a dead run. */
+export async function confirmPublish(
+  target: { runId: string },
+  auth: { leaseToken: string; leaseEpoch: number } | { successor: { runId: string; leaseToken: string; leaseEpoch: number } },
+  publishRef?: Record<string, unknown> | null
+): Promise<boolean> {
+  const url = cpUrl("/api/ingest/review-jobs/publish-confirm");
+  if (!url) return true;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify({ runId: target.runId, ...auth, ...(publishRef ? { publishRef } : {}) }),
+    signal: AbortSignal.timeout(8000),
+  });
+  return res.ok;
+}
+
+export async function resetPublish(
+  target: { runId: string },
+  auth: { leaseToken: string; leaseEpoch: number } | { successor: { runId: string; leaseToken: string; leaseEpoch: number } },
+  proof: string
+): Promise<boolean> {
+  const url = cpUrl("/api/ingest/review-jobs/publish-reset");
+  if (!url) return true;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify({ runId: target.runId, ...auth, proof }),
+    signal: AbortSignal.timeout(8000),
+  });
+  return res.ok;
+}
+
+export async function finalizeReviewRun(report: {
+  runId: string;
+  leaseToken: string;
+  leaseEpoch: number;
+  status: "success" | "failed" | "interrupted" | "superseded";
+  failureClass?: "transient" | "permanent" | null;
+  verdict?: string | null;
+  findings?: number | null;
+  durationMs?: number | null;
+  errorMsg?: string | null;
+  failedPhase?: string | null;
+  batchesTotal?: number | null;
+  batchesCompleted?: number | null;
+  publishedAt?: string | null;
+}): Promise<{ finalized: boolean; followUpRunId?: string | null } | null> {
+  const url = cpUrl("/api/ingest/review-jobs/finalize");
+  if (!url) return null;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(report),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    console.error(`[control-plane] finalize failed: ${res.status}`);
+    return null;
+  }
+  return res.json();
+}
+
+// ── Checkpoint store clients ──
+
+export interface CheckpointWrite {
+  checkpointType: "batch" | "integration";
+  batchIndex: number;
+  batchCount: number;
+  payload: Record<string, unknown>;
+  provider?: string | null;
+  model?: string | null;
+  usage?: Record<string, unknown> | null;
+}
+
+export async function saveReviewCheckpoints(payload: {
+  runId: string;
+  leaseToken: string;
+  leaseEpoch: number;
+  revisionFingerprint: string;
+  configHash: string;
+  checkpoints: CheckpointWrite[];
+  /** Record JSON contract rejections against the per-(batch, phase) ledger. */
+  jsonRejections?: Array<{ batchIndex: number; phase: "review" | "integration"; errorClass?: string }>;
+  plan?: { groups: unknown; batchFileIds: unknown; source: string; provider?: string | null; model?: string | null } | null;
+}): Promise<{ ok: boolean; stale?: boolean }> {
+  const url = cpUrl("/api/ingest/review-checkpoints");
+  if (!url) return { ok: true };
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (res.status === 409) return { ok: false, stale: true };
+  return { ok: res.ok };
+}
+
+export async function loadReviewCheckpoints(query: {
+  repositoryId: string;
+  prNumber: number;
+  revisionFingerprint: string;
+  configHash: string;
+}): Promise<{
+  batches: Array<{ checkpointType: "batch" | "integration"; batchIndex: number; batchCount: number; payload: Record<string, unknown>; provider?: string | null; model?: string | null; usage?: Record<string, unknown> | null }>;
+  jsonAttempts?: Array<{ batchIndex: number; phase: string; attempts: number }>;
+  plan: { groups: unknown; batchFileIds: unknown; source: string } | null;
+} | null> {
+  const url = cpUrl("/api/ingest/review-checkpoints");
+  if (!url) return null;
+  const qs = new URLSearchParams({
+    repositoryId: query.repositoryId,
+    prNumber: String(query.prNumber),
+    revisionFingerprint: query.revisionFingerprint,
+    configHash: query.configHash,
+  });
+  const res = await fetch(`${url}?${qs}`, {
+    headers: cpHeaders(),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+// ── Telemetry sink (best-effort buffered events) ──
+
+export interface ReviewLeaseRef {
+  runId: string;
+  leaseToken: string;
+  leaseEpoch: number;
+}
+
+import type { ReviewEvent } from "./reviewer-core/review-checkpoints.ts";
+
+/**
+ * Buffered event sink — batches minor events and flushes at natural
+ * boundaries (attempts, batches, phases). Failures are swallowed and
+ * counted; they never affect the review or lease ownership.
+ */
+export function createReviewTelemetrySink(getLease: () => ReviewLeaseRef | null) {
+  const buffer: ReviewEvent[] = [];
+  let dropped = 0;
+  let progress: { batchesCompleted?: number; batchesTotal?: number } = {};
+
+  async function flush(): Promise<void> {
+    const lease = getLease();
+    const events = buffer.splice(0, buffer.length);
+    if (!lease || (events.length === 0 && Object.keys(progress).length === 0)) return;
+    try {
+      const url = cpUrl("/api/ingest/review-events");
+      if (!url) return;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: cpHeaders(),
+        body: JSON.stringify({
+          runId: lease.runId,
+          leaseToken: lease.leaseToken,
+          leaseEpoch: lease.leaseEpoch,
+          events,
+          batchesCompleted: progress.batchesCompleted ?? null,
+          batchesTotal: progress.batchesTotal ?? null,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) dropped += events.length;
+    } catch {
+      dropped += events.length;
+    }
+  }
+
+  return {
+    event(event: ReviewEvent): void {
+      buffer.push(event);
+      if (buffer.length >= 20) void flush();
+    },
+    setProgress(batchesCompleted: number, batchesTotal: number): void {
+      progress = { batchesCompleted, batchesTotal };
+    },
+    /** Flush at natural boundaries — also acts as an application-level heartbeat. */
+    flush(): Promise<void> {
+      return flush();
+    },
+    droppedCount(): number {
+      return dropped;
+    },
+  };
+}
+
+/** Independent alert channel (works even when the control plane is down). */
+export async function sendReviewAlert(message: string, detail: Record<string, unknown>): Promise<void> {
+  const url = process.env.ALERT_WEBHOOK_URL;
+  if (!url) return;
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: `[Codrevia] ${message}`, ...detail }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    // Alerts are best-effort by definition.
+  }
 }

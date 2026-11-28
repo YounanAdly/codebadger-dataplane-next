@@ -1,61 +1,31 @@
 // src/app/api/webhook/route.ts
 /**
- * GitHub webhook adapter — thin layer that validates, normalizes, and delegates.
- * All GitHub-specific logic lives in src/lib/providers/github.ts.
- * All review logic lives in src/lib/reviewer-core/ai-review.ts.
+ * GitHub + GitLab webhook adapter — thin layer that validates, registers a
+ * DURABLE review job (before the acknowledgment), and delegates to the shared
+ * review-job runner inside after() (waitUntil).
  *
- * GitHub abandons a delivery after ~10s, but reviews take tens of seconds to
- * minutes. The handler therefore acknowledges immediately (202) and runs the
- * review in the background via after() (waitUntil) — GitHub sees a fast 200
- * while the review completes and reports through the Control Plane.
+ * The platform sees a fast 200/202 while the review runs under lease/fencing
+ * with checkpoint/resume; a job whose background execution never starts is
+ * recovered by the cron worker. Enqueue failure is fail-closed (503) so no
+ * delivery is acknowledged without persistence.
+ *
+ * All review/publish logic lives in src/lib/review-jobs/* and
+ * src/lib/reviewer-core/ai-review.ts.
  */
 import { NextRequest, NextResponse, after } from "next/server";
 import crypto from "node:crypto";
-import { reportRun, reportStructuredReview, reportPrState, checkProjectActive } from "@/lib/control-plane";
-import { diffStats, telemetryFindings } from "@/lib/review-telemetry";
+import { reportPrState, reportRun, checkProjectActive, registerReviewJob, sendReviewAlert } from "@/lib/control-plane";
+import { runReviewJob, type ReviewJobSpec } from "@/lib/review-jobs/runner";
+import { createGithubAdapter } from "@/lib/review-jobs/github-job";
+import { createGitLabAdapter } from "@/lib/review-jobs/gitlab-job";
 import {
-  makeOctokit,
-  renderComment,
-  cleanupOldBotComments,
-  postSummary,
-  postReview,
-  createCheckRun,
-  updateCheckRun,
-  postCommitComment,
-  fetchPrDiff,
-  fetchCommitDiff,
+  makeOctokit, renderComment, createCheckRun, updateCheckRun, postCommitComment, fetchCommitDiff,
 } from "@/lib/providers/github";
-import {
-  getGitLabCredentials,
-  fetchMrDiff,
-  fetchMrHeadSha,
-  postMrSummary,
-} from "@/lib/providers/gitlab";
-import { executeReview, type ReviewTraceContext } from "@/lib/reviewer-core/ai-review";
-import { loadConfig } from "@/lib/reviewer-core/config";
+import { executeReview } from "@/lib/reviewer-core/ai-review";
 
-export const maxDuration = 300; // background reviews can take minutes
+export const maxDuration = 800;
 
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
-
-interface GitLabWebhookTrace {
-  traceId: string;
-  deliveryId: string | null;
-  eventUuid: string | null;
-  webhookUuid: string | null;
-}
-
-function webhookDebugLog(fields: Record<string, unknown>): void {
-  if (process.env.AI_REQUEST_DEBUG !== "1") return;
-  console.info(JSON.stringify({ source: "gitlab-webhook", ...fields }));
-}
-
-function safeErrorSummary(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message
-    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
-    .slice(0, 2_000);
-}
 
 function isAuthConfigured(): boolean {
   return process.env.NODE_ENV !== "production" || !!WEBHOOK_SECRET;
@@ -70,11 +40,6 @@ function verifySignature(rawBody: string, signature: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function isBranchEnabled(branch: string): boolean {
-  const env = process.env.ENABLED_BRANCHES || "main,development";
-  return env.split(",").map((b) => b.trim()).filter(Boolean).includes(branch);
-}
-
 /**
  * GitLab deliveries authenticate with the plain hook secret in the
  * X-Gitlab-Token header (constant-time compare) — no HMAC, unlike GitHub.
@@ -84,6 +49,58 @@ function verifyGitLabToken(tokenHeader: string): boolean {
   const a = Buffer.from(tokenHeader);
   const b = Buffer.from(WEBHOOK_SECRET);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function isBranchEnabled(branch: string): boolean {
+  const env = process.env.ENABLED_BRANCHES || "main,development";
+  return env.split(",").map((b) => b.trim()).filter(Boolean).includes(branch);
+}
+
+function safeErrorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]").slice(0, 2_000);
+}
+
+/** Register the durable job with short retries; fail-closed on total failure. */
+async function registerWithRetry(spec: ReviewJobSpec): Promise<string> {
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const registered = await registerReviewJob({
+        ...spec,
+        jobPayload: spec.jobPayload ?? {},
+        provisionalRevision: spec.headSha || "unresolved",
+      });
+      if (registered) return registered.runId;
+      lastError = new Error("control plane not configured");
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+  }
+  throw lastError instanceof Error ? lastError : new Error("registration failed");
+}
+
+async function enqueueReviewJob(
+  spec: ReviewJobSpec,
+  context: { source: string; prLabel: string }
+): Promise<NextResponse> {
+  let runId: string;
+  try {
+    runId = await registerWithRetry(spec);
+  } catch (error) {
+    const message = safeErrorSummary(error);
+    console.error(`[${context.source}] DURABLE ENQUEUE FAILED for ${context.prLabel}: ${message}`);
+    void sendReviewAlert(`Durable enqueue failed for ${context.prLabel}`, { provider: spec.provider, error: message.slice(0, 300) });
+    return NextResponse.json({ error: "Job registration unavailable — redeliver", detail: message.slice(0, 300) }, { status: 503 });
+  }
+  after(() => {
+    const adapter = spec.provider === "GITHUB" ? createGithubAdapter(spec) : createGitLabAdapter(spec);
+    void runReviewJob({ spec, adapter, runId })
+      .then((outcome) => console.info(`[${context.source}] job ${context.prLabel}: ${outcome.status}${outcome.reason ? ` (${outcome.reason})` : ""}`))
+      .catch((error) => console.error(`[${context.source}] unhandled review error:`, safeErrorSummary(error)));
+  });
+  return NextResponse.json({ message: "Review queued", runId }, { status: 202 });
 }
 
 export async function POST(req: NextRequest) {
@@ -108,46 +125,54 @@ export async function POST(req: NextRequest) {
     }
 
     if (payload?.object_kind === "merge_request") {
-      const startedAt = Date.now();
-      const trace: GitLabWebhookTrace = {
-        traceId: crypto.randomUUID(),
-        deliveryId: req.headers.get("webhook-id") || req.headers.get("idempotency-key"),
-        eventUuid: req.headers.get("x-gitlab-event-uuid"),
-        webhookUuid: req.headers.get("x-gitlab-webhook-uuid"),
-      };
       const mr = payload.object_attributes;
-      webhookDebugLog({
-        event: "webhook_received",
-        ...trace,
-        action: mr?.action || "open",
-        projectId: payload.project?.id ?? null,
-        mrIid: mr?.iid ?? null,
-        headSha: mr?.last_commit?.id ?? null,
-      });
-      after(() =>
-        handleGitLabMergeRequest(payload, startedAt, trace).catch((e) => {
-          console.error(JSON.stringify({
-            source: "gitlab-webhook",
-            event: "unhandled_review_error",
-            traceId: trace.traceId,
-            deliveryId: trace.deliveryId,
-            eventUuid: trace.eventUuid,
-            webhookUuid: trace.webhookUuid,
-            action: mr?.action || "open",
-            projectId: payload.project?.id ?? null,
-            mrIid: mr?.iid ?? null,
-            headSha: mr?.last_commit?.id ?? null,
-            error: safeErrorSummary(e),
-          }));
-        })
-      );
-      return NextResponse.json({ message: "Review queued" }, { status: 202 });
+      const project = payload.project;
+      if (!mr?.iid || !project?.id) return NextResponse.json({ message: "Event ignored" });
+      const action: string = mr.action || "open";
+      const repositoryId = String(project.id);
+      const traceId = crypto.randomUUID();
+
+      // State transitions never trigger a review — sync PR state upstream.
+      if (action === "close" || action === "merge") {
+        await reportPrState({
+          provider: "GITLAB", repositoryId, prNumber: mr.iid,
+          state: action === "merge" ? "merged" : "closed",
+          mergedAt: action === "merge" ? (mr.updated_at || mr.updatedAt || null) : null,
+        });
+        return NextResponse.json({ message: "State synced" });
+      }
+      if (!["open", "reopen", "update"].includes(action)) {
+        return NextResponse.json({ message: "Event ignored" });
+      }
+
+      const isActive = await checkProjectActive();
+      if (!isActive) {
+        await reportRun({ eventType: `merge_request.${action}`, prNumber: mr.iid, status: "skipped", errorMsg: "Project is inactive" });
+        return NextResponse.json({ message: "Project inactive — review skipped" });
+      }
+
+      const spec: ReviewJobSpec = {
+        provider: "GITLAB",
+        repositoryId,
+        prNumber: mr.iid,
+        headSha: mr.last_commit?.id || "",
+        eventType: `merge_request.${action}`,
+        traceId,
+        jobPayload: {
+          title: mr.title || `MR !${mr.iid}`,
+          description: (mr.description || "").slice(0, 2000),
+          authorDisplayName: payload.user?.name || payload.user?.username || "unknown",
+          authorId: String(payload.user?.id ?? payload.user?.username ?? "unknown"),
+          provisionalRevision: mr.last_commit?.id || "unresolved",
+        },
+      };
+      return enqueueReviewJob(spec, { source: "gitlab-webhook", prLabel: `MR !${mr.iid}` });
     }
     return NextResponse.json({ message: "Event ignored" });
   }
 
+  // ── GitHub dispatch ──
   const signature = req.headers.get("x-hub-signature-256") || "";
-
   if (!isAuthConfigured()) {
     return NextResponse.json({ message: "Webhook authentication not configured" }, { status: 401 });
   }
@@ -163,94 +188,58 @@ export async function POST(req: NextRequest) {
   }
 
   const event = req.headers.get("x-github-event");
-  const startedAt = Date.now();
 
   if (event === "pull_request") {
-    after(() =>
-      handlePullRequest(payload, startedAt).catch((e) =>
-        console.error("[webhook] unhandled pull_request review error:", e)
-      )
-    );
-    return NextResponse.json({ message: "Review queued" }, { status: 202 });
+    const { action, pull_request, repository } = payload;
+    if (action === "closed" && pull_request?.number && repository?.owner?.login && repository?.name) {
+      await reportPrState({ provider: "GITHUB",
+        repositoryId: `${repository.owner.login}/${repository.name}`,
+        prNumber: pull_request.number,
+        state: pull_request.merged_at ? "merged" : "closed",
+        mergedAt: pull_request.merged_at || null });
+      return NextResponse.json({ message: "State synced" });
+    }
+    if (!["opened", "synchronize", "reopened"].includes(action)) {
+      return NextResponse.json({ message: "Action ignored" });
+    }
+    const isActive = await checkProjectActive();
+    if (!isActive) {
+      await reportRun({ eventType: `pull_request.${action}`, prNumber: pull_request?.number, status: "skipped", errorMsg: "Project is inactive" });
+      return NextResponse.json({ message: "Project inactive — review skipped" });
+    }
+    const spec: ReviewJobSpec = {
+      provider: "GITHUB",
+      repositoryId: `${repository.owner.login}/${repository.name}`,
+      prNumber: pull_request.number,
+      headSha: pull_request.head?.sha || "",
+      eventType: `pull_request.${action}`,
+      traceId: crypto.randomUUID(),
+      jobPayload: {
+        owner: repository.owner.login,
+        repo: repository.name,
+        title: pull_request.title || `PR #${pull_request.number}`,
+        description: (pull_request.body || "").slice(0, 2000),
+        authorDisplayName: pull_request.user?.login || "unknown",
+        authorId: String(pull_request.user?.id || pull_request.user?.login || "unknown"),
+        prState: pull_request.state || "open",
+        provisionalRevision: pull_request.head?.sha || "unresolved",
+      },
+    };
+    return enqueueReviewJob(spec, { source: "webhook", prLabel: `PR #${pull_request.number}` });
   }
+
   if (event === "push") {
-    after(() =>
-      handlePush(payload, startedAt).catch((e) =>
-        console.error("[webhook] unhandled push review error:", e)
-      )
-    );
-    return NextResponse.json({ message: "Push review queued" }, { status: 202 });
+    // Push reviews stay on the existing single-batch flow (outside the
+    // checkpoint/job lifecycle — documented capability difference, V5.1 §8).
+    return handlePush(payload, Date.now());
   }
   return NextResponse.json({ message: "Event ignored" });
 }
 
-async function handlePullRequest(payload: any, startedAt: number) {
-  const { action, pull_request, repository } = payload;
-  if (action === "closed" && pull_request?.number && repository?.owner?.login && repository?.name) {
-    await reportPrState({ provider: "GITHUB", repositoryId: `${repository.owner.login}/${repository.name}`,
-      prNumber: pull_request.number, state: pull_request.merged_at ? "merged" : "closed",
-      mergedAt: pull_request.merged_at || null });
-    return;
-  }
-  if (!["opened", "synchronize", "reopened"].includes(action)) {
-    return NextResponse.json({ message: "Action ignored" });
-  }
-
-  const isActive = await checkProjectActive();
-  if (!isActive) {
-    await reportRun({ eventType: `pull_request.${action}`, prNumber: pull_request.number, status: "skipped", errorMsg: "Project is inactive" });
-    return NextResponse.json({ message: "Project inactive — review skipped" });
-  }
-
-  try {
-    const octokit = await makeOctokit();
-    const owner = repository.owner.login;
-    const repo = repository.name;
-    const prNumber = pull_request.number;
-
-    const diff = await fetchPrDiff(octokit, owner, repo, prNumber);
-    const result = await executeReview({ diff, fakePr: pull_request, renderComment });
-
-    await postSummary(octokit, owner, repo, prNumber, result.summaryMd);
-    try { await cleanupOldBotComments(octokit, owner, repo, prNumber); } catch (e: any) { console.warn(`[review] cleanup failed: ${e.message}`); }
-    await postReview(octokit, owner, repo, prNumber, pull_request.head.sha, result.comments);
-
-    // Auto-title: rename the PR to reflect the actual changes. Only on
-    // "opened" (never fight the author on later pushes) and only when the
-    // AI produced a meaningfully different title. Best-effort — a failed
-    // rename must never fail the review.
-    if (action === "opened" && result.suggestedPrTitle && result.suggestedPrTitle !== pull_request.title) {
-      try {
-        const config = await loadConfig();
-        if (config.autoUpdatePrTitle) {
-          await octokit.rest.pulls.update({ owner, repo, pull_number: prNumber, title: result.suggestedPrTitle });
-          console.log(`[review] PR title updated to: "${result.suggestedPrTitle}"`);
-        }
-      } catch (e: any) {
-        console.warn(`[review] could not update PR title: ${e.message}`);
-      }
-    }
-
-    const structured = await reportStructuredReview({
-      provider: "GITHUB", repositoryId: `${owner}/${repo}`, prNumber,
-      revision: pull_request.head.sha, eventType: `pull_request.${action}`,
-      verdict: result.verdict, durationMs: Date.now() - startedAt,
-      author: {
-        id: String(pull_request.user?.id || pull_request.user?.login || "unknown"),
-        displayName: pull_request.user?.login || "unknown",
-        isBot: pull_request.user?.type === "Bot" || /\[bot\]$/i.test(pull_request.user?.login || ""),
-      },
-      ...diffStats(diff), prState: pull_request.state || "open", mergedAt: pull_request.merged_at || null,
-      findings: telemetryFindings(result.allFindings),
-    });
-    if (!structured) await reportRun({ eventType: `pull_request.${action}`, prNumber, verdict: result.verdict, findings: result.allFindings.length, durationMs: Date.now() - startedAt, status: "success" });
-    return NextResponse.json({ message: "Review posted", scanner: result.scannerFindings.length, ai: result.aiResult.findings?.length || 0, verdict: result.verdict });
-  } catch (err: any) {
-    await reportRun({ eventType: `pull_request.${action}`, prNumber: payload.pull_request?.number ?? null, durationMs: Date.now() - startedAt, status: "failed", errorMsg: String(err.message || err).slice(0, 2000) });
-    return NextResponse.json({ message: err.message }, { status: 500 });
-  }
-}
-
+/**
+ * GitHub push review — unchanged single-batch flow (reportRun-only; no job
+ * row, no checkpoints). Truncated to 50K chars exactly as before.
+ */
 async function handlePush(payload: any, startedAt: number) {
   const { ref, after: headSha, repository } = payload;
   const branchName = ref.replace("refs/heads/", "");
@@ -299,178 +288,5 @@ async function handlePush(payload: any, startedAt: number) {
   } catch (err: any) {
     await reportRun({ eventType: "push", durationMs: Date.now() - startedAt, status: "failed", errorMsg: String(err.message || err).slice(0, 2000) });
     return NextResponse.json({ message: err.message }, { status: 500 });
-  }
-}
-
-/**
- * GitLab merge_request webhook — mirrors handlePullRequest: review on
- * open/reopen/update, report closed/merged state, then report the structured
- * result back to the Control Plane.
- */
-async function handleGitLabMergeRequest(
-  payload: any,
-  startedAt: number,
-  webhookTrace: GitLabWebhookTrace
-) {
-  const mr = payload.object_attributes;
-  const project = payload.project;
-  if (!mr?.iid || !project?.id) return;
-  const action: string = mr.action || "open";
-  const repositoryId = String(project.id);
-  let revision: string = mr.last_commit?.id || "";
-  let reviewFingerprint = `gitlab:${repositoryId}:${mr.iid}:unknown`;
-  let stage = "starting";
-
-  // State transitions never trigger a review — just sync PR state upstream.
-  if (action === "close" || action === "merge") {
-    await reportPrState({
-      provider: "GITLAB", repositoryId, prNumber: mr.iid,
-      state: action === "merge" ? "merged" : "closed",
-      mergedAt: action === "merge" ? (mr.updated_at || mr.updatedAt || null) : null,
-    });
-    return;
-  }
-  if (!["open", "reopen", "update"].includes(action)) {
-    webhookDebugLog({
-      event: "review_skipped",
-      reason: "unsupported_action",
-      ...webhookTrace,
-      projectId: repositoryId,
-      mrIid: mr.iid,
-      action,
-    });
-    return; // approved/unapproved/other actions are not reviews
-  }
-
-  try {
-    stage = "check_project_active";
-    const isActive = await checkProjectActive();
-    if (!isActive) {
-      webhookDebugLog({
-        event: "review_skipped",
-        reason: "project_inactive",
-        ...webhookTrace,
-        projectId: repositoryId,
-        mrIid: mr.iid,
-        action,
-      });
-      stage = "report_skipped";
-      await reportRun({ eventType: `merge_request.${action}`, prNumber: mr.iid, status: "skipped", errorMsg: "Project is inactive" });
-      return;
-    }
-
-    stage = "gitlab_credentials";
-    const creds = await getGitLabCredentials();
-    const author = payload.user || {};
-
-    // Capture the MR revision so separate deliveries for the same commit can be correlated.
-    stage = "resolve_revision";
-    if (!revision) {
-      try {
-        revision = await fetchMrHeadSha(creds, repositoryId, mr.iid);
-      } catch (e: any) {
-        console.warn("[gitlab] head sha fetch failed:", e.message);
-      }
-    }
-    reviewFingerprint = `gitlab:${repositoryId}:${mr.iid}:${revision || "unknown"}`;
-
-    stage = "fetch_mr_diff";
-    webhookDebugLog({
-      event: "diff_fetch_started",
-      ...webhookTrace,
-      reviewFingerprint,
-      projectId: repositoryId,
-      mrIid: mr.iid,
-      action,
-      revision: revision || null,
-    });
-    const diff = await fetchMrDiff(creds, repositoryId, mr.iid);
-    const limitedDiff = diff.length > 50000 ? diff.slice(0, 50000) + "\n\n[...truncated...]" : diff;
-    webhookDebugLog({
-      event: "diff_fetch_completed",
-      ...webhookTrace,
-      reviewFingerprint,
-      projectId: repositoryId,
-      mrIid: mr.iid,
-      diffChars: diff.length,
-      submittedDiffChars: limitedDiff.length,
-      diffTruncated: limitedDiff.length < diff.length,
-    });
-
-    stage = "ai_review";
-    webhookDebugLog({
-      event: "review_started",
-      ...webhookTrace,
-      reviewFingerprint,
-      projectId: repositoryId,
-      mrIid: mr.iid,
-      action,
-      revision: revision || null,
-      diffChars: diff.length,
-      submittedDiffChars: limitedDiff.length,
-      diffTruncated: limitedDiff.length < diff.length,
-      elapsedMsBeforeModel: Date.now() - startedAt,
-    });
-
-    const fakePr = {
-      title: mr.title || `MR !${mr.iid}`,
-      user: { login: author.username || author.name || "unknown" },
-      body: mr.description || "",
-    };
-    const reviewTrace: ReviewTraceContext = {
-      traceId: webhookTrace.traceId,
-      reviewFingerprint,
-    };
-    const result = await executeReview({ diff: limitedDiff, fakePr, renderComment, trace: reviewTrace });
-
-    stage = "publish_summary";
-    await postMrSummary(creds, repositoryId, mr.iid, result.summaryMd);
-
-    stage = "report_review";
-    const structured = await reportStructuredReview({
-      provider: "GITLAB", repositoryId, prNumber: mr.iid,
-      revision: revision || `mr-${mr.iid}`, eventType: `merge_request.${action}`,
-      verdict: result.verdict, durationMs: Date.now() - startedAt,
-      author: {
-        id: String(author.id ?? author.username ?? "unknown"),
-        displayName: author.name || author.username || "unknown",
-        isBot: /\[bot\]$/i.test(author.username || "") || /bot$/i.test(author.username || ""),
-      },
-      ...diffStats(diff), prState: "open", mergedAt: null,
-      findings: telemetryFindings(result.allFindings),
-    });
-    if (!structured) {
-      await reportRun({ eventType: `merge_request.${action}`, prNumber: mr.iid, verdict: result.verdict, findings: result.allFindings.length, durationMs: Date.now() - startedAt, status: "success" });
-    }
-    webhookDebugLog({
-      event: "review_completed",
-      ...webhookTrace,
-      reviewFingerprint,
-      projectId: repositoryId,
-      mrIid: mr.iid,
-      action,
-      revision: revision || null,
-      verdict: result.verdict,
-      findings: result.allFindings.length,
-      durationMs: Date.now() - startedAt,
-    });
-  } catch (err: any) {
-    const errorMsg = safeErrorSummary(err);
-    console.error(JSON.stringify({
-      source: "gitlab-webhook",
-      event: "review_failed",
-      ...webhookTrace,
-      reviewFingerprint,
-      projectId: repositoryId,
-      mrIid: mr.iid,
-      action,
-      revision: revision || null,
-      stage,
-      durationMs: Date.now() - startedAt,
-      status: typeof err?.status === "number" ? err.status : null,
-      errorName: err instanceof Error ? err.name : "UnknownError",
-      error: errorMsg,
-    }));
-    await reportRun({ eventType: `merge_request.${action || "open"}`, prNumber: mr.iid ?? null, durationMs: Date.now() - startedAt, status: "failed", errorMsg });
   }
 }

@@ -5,6 +5,11 @@ interface RetryOptions {
   traceId?: string;
   reviewFingerprint?: string;
   timeoutMs?: number;
+  /** Override the provider default retry count (planning uses fewer). */
+  maxRetries?: number;
+  /** Cap the cumulative wait across retries (planning uses ~15s so the
+   *  deterministic fallback triggers fast instead of burning the budget). */
+  waitBudgetMs?: number;
 }
 
 type DebugLevel = "info" | "warn" | "error";
@@ -77,7 +82,8 @@ export async function fetchWithRetries(
   doFetch: () => Promise<Response>,
   options: RetryOptions = {},
 ): Promise<Response> {
-  const maxRetries = provider === "gemini" ? 5 : 3;
+  const maxRetries = options.maxRetries ?? (provider === "gemini" ? 5 : 3);
+  const waitBudgetMs = options.waitBudgetMs ?? 120_000;
   const wait = options.wait || ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   let waitedMs = 0;
   let lastStatus = 0;
@@ -145,7 +151,7 @@ export async function fetchWithRetries(
     if (attempt === maxRetries) break;
     const delayMs = requestedDelayMs || Math.pow(2, attempt + 1) * 1000 + Math.floor(Math.random() * 800);
     // Never retry sooner than Google asks; leave time for the review to finish.
-    if (delayMs > 60_000 || waitedMs + delayMs > 120_000) break;
+    if (delayMs > 60_000 || waitedMs + delayMs > waitBudgetMs) break;
     console.warn(`[${provider}]${options.phase ? ` ${options.phase}` : ""} ${lastStatus} — retrying in ${delayMs}ms (retry ${attempt + 1}/${maxRetries})`);
     debugLog("warn", {
       event: "provider_retry_scheduled",

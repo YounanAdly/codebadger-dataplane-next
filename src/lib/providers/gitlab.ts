@@ -25,7 +25,9 @@ export async function getGitLabCredentials(): Promise<GitLabCredentials> {
   return creds;
 }
 
-function api(
+/** Raw GitLab REST call — exported for the review-job module's
+ *  freshness/marker-reconciliation calls (same auth semantics). */
+export function api(
   creds: GitLabCredentials,
   path: string,
   init?: RequestInit

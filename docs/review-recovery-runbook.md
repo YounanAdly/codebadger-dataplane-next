@@ -1,0 +1,41 @@
+# Review Recovery Runbook (V5.1)
+
+كيفية تشخيص واستعادة مراجعات Codrevia بعد أي انقطاع. البنية: الـwebhook يسجّل مهمة دائمة قبل الـack، والتنفيذ يعمل في الخلفية (`after()` + lease/fencing)، والـcron كل دقيقة يستكمل ما توقف، وكل دفعة تُحفظ لحظة نجاحها (checkpoint/resume).
+
+## الحالات على صفحة الـRun (الـDashboard)
+
+| الحالة | المعنى | الإجراء |
+|---|---|---|
+| `queued` | مسجلة بانتظار التنفيذ (تنفيذ after() لم يبدأ أو السعة ممتلئة) | لا شيء — cron يلتقطها ≤60 ثانية |
+| `running` | تنفيذ حي (heartbeat كل 45 ثانية) | راقب الـtimeline: خطوة/دفعة بالحالة |
+| `interrupted` | توقف ناعم (ميزانية زمن / فقدان lease / نشر غير مؤكد) — الـcheckpoints محفوظة | cron يكملها تلقائيًا، أو زر "استكمال من الخطوة N/M" |
+| `failed (transient)` | فشل قابل لإعادة المحاولة (503/حصة/JSON ضمن الميزانية) | cron يعيد بعد backoff؛ retry اليدوي متاح |
+| `failed (permanent)` | فشل قاطع (إعداد غير صالح / JSON بعد 3 محاولات) | زر Retry بعد إصلاح السبب (قواعد/إعدادات) |
+| `superseded` | استُبدلت بمراجعة أحدث (push جديد أثناء التنفيذ) | لا إجراء |
+| `skipped` | مكرر/فرع معطل/frash صغير | لا إجراء |
+
+## عند فشل تسجيل المهمة (Durable Enqueue Failed)
+
+الـwebhook يرد **503** — لا يُقبل أي ack بدون تسجيل دائم:
+
+1. **Azure DevOps**: يعيد الإرسال تلقائيًا (backoff محدود) — تحقق من Service Hooks → History.
+2. **GitLab**: يعيد الإرسال تلقائيًا لفترة.
+3. **GitHub**: لا يعيد تلقائيًا — Webhooks → إعداد الـrepo → Recent Deliveries → حدد الـdelivery الفاشل → **Redeliver**.
+4. التنبيه: إن ضُبط `ALERT_WEBHOOK_URL` وصل إشعار مستقل حتى مع سقوط الـControl Plane.
+
+## مفاتيح التشخيص
+
+- **Timeline**: `GET /api/projects/[slug]/runs/[runId]/timeline` — الأحداث بترتيبها: `batch_attempt/batch_completed/json_rejected (بتشخيص بنيوي آمن)/reconcile_pass/…`.
+- **التوكنز المستهلكة**: `prompt/output/thoughts` لكل محاولة في الـtimeline.
+- **نشر غير مؤكد**: أحداث `reconcile_pass` — البحث بالماركر `codrevia-review:<hash>` بترقيم كامل + إعادة تحقق متباعدة قبل أي إعادة نشر.
+- **الـlease**: خطأ `lease lost` في اللوج = العامل فقد الملكية (انتهت TTL أو استُبدل) — cron يتولى الاستكمال تلقائيًا.
+
+## Rollback
+
+- `REVIEW_EXECUTION_MODE=inline` → تنفيذ متزامن داخل الـwebhook (نفس الـlease/fencing والـcheckpoints).
+- `WORKER_DISABLED=1` → تعطيل worker الـcron.
+- `maxDuration = 800` على مسارات الـwebhook والـworker.
+
+## متغيرات بيئة الداتا بليم ذات الصلة
+
+`REVIEW_EXECUTION_MODE` · `REVIEW_TIME_BUDGET_MS` · `REVIEW_LEASE_TTL_MS` · `REVIEW_LEASE_RENEW_INTERVAL_MS` · `PUBLISH_INTENT_TTL_MS` · `RECONCILE_RECHECK_DELAY_MS` · `RECONCILE_MAX_ROUNDS` · `REVIEW_PUBLISH_ATTEMPTS_MAX` · `REVIEW_JSON_RETRY_MAX` · `REVIEW_TRANSIENT_BACKOFF_BASE_MS` · `CRON_SECRET` · `WORKER_DISABLED` · `ALERT_WEBHOOK_URL` · `AI_REQUEST_DEBUG=1` (لوجات مفصلة).
