@@ -360,8 +360,8 @@ export function loadRuleBundle(
       const display = `${configDir}/${f}`;
       const path = confinedRuleFile(
         repoRoot,
-        join(repoRoot, configDir),
-        resolve(repoRoot, configDir, f)
+        join(/* turbopackIgnore: true */ repoRoot, configDir),
+        resolve(/* turbopackIgnore: true */ repoRoot, configDir, f)
       );
       if (!path) {
         skipped.push(`${display} (missing or outside repository rules)`);

@@ -2,6 +2,15 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { scanDiff, parseUnifiedDiffFiles } from "@/lib/reviewer-core/rules-scanner";
 import { runAIReview } from "@/lib/reviewer-core/ai-review";
+import { isGeneratedFile } from "@/lib/reviewer-core/platform-detector";
+import { createUnifiedFileDiff } from "@/lib/reviewer-core/unified-diff";
+import {
+  isProjectRulePath,
+  MAX_PROJECT_RULE_FILE_BYTES,
+  MAX_PROJECT_RULE_FILES,
+  PROJECT_RULES_DIR,
+  type ProjectRuleFile,
+} from "@/lib/reviewer-core/project-rules";
 import { withGeminiModel } from "@/lib/reviewer-core/gemini-model";
 import { reportRun, reportStructuredReview, reportPrState, checkProjectActive, getAzureDevOpsToken } from "@/lib/control-plane";
 import { diffStats, telemetryFindings } from "@/lib/review-telemetry";
@@ -177,55 +186,194 @@ async function getPullRequestDiff(project: string, repoId: string, prId: string)
   );
   const iters = iterations.value || [];
   const latest = iters[iters.length - 1];
-  if (!latest) return "";
+  if (!latest) return { diff: "", projectRules: [] as ProjectRuleFile[] };
 
   const iterationId = latest.id;
-  const headCommit =
-    latest.sourceRefCommit?.commitId ||
-    latest.commonRefCommit?.commitId ||
-    latest.targetRefCommit?.commitId;
+  const headCommit = latest.sourceRefCommit?.commitId;
+  const baseCommit = latest.commonRefCommit?.commitId || latest.targetRefCommit?.commitId;
+  if (!headCommit || !baseCommit) {
+    throw new Error(`PR #${prId} iteration ${iterationId} is missing source or base commit metadata`);
+  }
 
-  const iterChanges = await ado(
-    `${repoUrl(project, repoId)}/pullRequests/${prId}/iterations/${iterationId}/changes?api-version=${API_VERSION}`
-  );
+  // The changes endpoint is paginated (100 entries by default). Keep walking
+  // it so large PRs do not silently lose their remaining files.
+  const entries: any[] = [];
+  let skip = 0;
+  let top = 100;
+  for (let pageNumber = 0; pageNumber < 50; pageNumber++) {
+    const query = new URLSearchParams({ "$top": String(top), "$skip": String(skip), "api-version": API_VERSION });
+    const page = await ado(
+      `${repoUrl(project, repoId)}/pullRequests/${prId}/iterations/${iterationId}/changes?${query}`
+    );
+    const pageEntries = Array.isArray(page.changeEntries) ? page.changeEntries : [];
+    entries.push(...pageEntries);
+    const nextSkip = Number(page.nextSkip || 0);
+    if (pageEntries.length === 0 || nextSkip <= skip) break;
+    skip = nextSkip;
+    top = Number(page.nextTop || top) || top;
+  }
+
+  const maxChangedFiles = 250;
+  const fileEntries = entries
+    .filter((change) => change?.item?.path && !change.item.isFolder)
+    .filter((change) => !isGeneratedFile(change.item.path));
+  const preFilteredCount = entries.length - fileEntries.length;
+  const selectedEntries = fileEntries.slice(0, maxChangedFiles);
+  if (fileEntries.length > selectedEntries.length) {
+    console.warn(`[azure-webhook] change list capped at ${maxChangedFiles} of ${fileEntries.length} files`);
+  }
+
+  const maxFileBytes = 100_000;
+  const maxDiffChars = 180_000;
+  const binaryPath = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|7z|ttf|otf|woff2?|mp4|mov|bin)$/i;
+
+  async function fetchItemText(
+    path: string,
+    commit: string,
+    byteLimit = maxFileBytes,
+  ): Promise<string | null> {
+    const query = new URLSearchParams({
+      path,
+      "versionDescriptor.version": commit,
+      "versionDescriptor.versionType": "commit",
+      includeContent: "true",
+      "api-version": API_VERSION,
+    });
+    const response = await fetch(`${repoUrl(project, repoId)}/items?${query}`, {
+      headers: { accept: "text/plain", authorization: adoAuthHeader() },
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      throw new Error(`ADO item ${path} at ${commit.slice(0, 8)} → ${response.status}`);
+    }
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > byteLimit) {
+      throw new Error(`file exceeds ${byteLimit} byte review limit`);
+    }
+    return text;
+  }
+
+  const fileDiffs = new Array<string>(selectedEntries.length);
+  let cursor = 0;
+  let failedFiles = 0;
+  await Promise.all(Array.from({ length: Math.min(8, selectedEntries.length) }, async () => {
+    while (true) {
+      const index = cursor++;
+      if (index >= selectedEntries.length) return;
+      const change = selectedEntries[index];
+      const path = String(change.item.path);
+      const changeType = String(change.changeType || "").toLowerCase();
+      if (binaryPath.test(path)) continue;
+
+      const isAdd = changeType.includes("add") || changeType.includes("undelete");
+      const isDelete = changeType.includes("delete");
+      const oldPath = String(change.originalPath || path);
+      try {
+        const embeddedNewContent = change.newContent?.contentType === "rawText" &&
+          typeof change.newContent.content === "string"
+          ? change.newContent.content as string
+          : null;
+        const [oldContent, fetchedNewContent] = await Promise.all([
+          isAdd ? Promise.resolve(null) : fetchItemText(oldPath, baseCommit),
+          isDelete || embeddedNewContent !== null
+            ? Promise.resolve(null)
+            : fetchItemText(path, headCommit),
+        ]);
+        const newContent = isDelete ? null : (embeddedNewContent ?? fetchedNewContent);
+        if (!isAdd && !isDelete && oldContent === null) {
+          throw new Error("base version content was not found");
+        }
+        if (!isDelete && newContent === null) {
+          throw new Error("source version content was not found");
+        }
+        fileDiffs[index] = createUnifiedFileDiff({
+          oldPath: isAdd ? null : oldPath,
+          newPath: isDelete ? null : path,
+          oldContent,
+          newContent,
+        });
+      } catch (error) {
+        failedFiles++;
+        console.warn(`[azure-webhook] skip diff for ${path}: ${error instanceof Error ? error.message : "unknown error"}`);
+      }
+    }
+  }));
 
   const out: string[] = [];
-  for (const c of iterChanges.changeEntries || []) {
-    const path = c.item?.path || "";
-    if (!path) continue;
-    const changeType = String(c.changeType || "").toLowerCase();
-    if (changeType.includes("delete")) continue;
-
-    try {
-      const url =
-        `${repoUrl(project, repoId)}/items` +
-        `?path=${encodeURIComponent(path)}` +
-        `&versionDescriptor.version=${headCommit}` +
-        `&versionDescriptor.versionType=commit` +
-        `&includeContent=true` +
-        `&api-version=${API_VERSION}`;
-
-      const res = await fetch(url, {
-        headers: { accept: "text/plain", authorization: adoAuthHeader() },
-      });
-      if (!res.ok) {
-        console.warn(`[azure-webhook] items ${path} → ${res.status}`);
-        continue;
-      }
-      const text = await res.text();
-      if (!text) continue;
-
-      out.push(`diff --git a${path} b${path}`);
-      out.push(`--- a${path}`);
-      out.push(`+++ b${path}`);
-      const lines = text.split("\n");
-      out.push(`@@ -1,${lines.length} +1,${lines.length} @@`);
-      for (const l of lines) out.push(`+${l}`);
-    } catch (err: any) {
-      console.warn(`[azure-webhook] skip file ${path}: ${err.message}`);
+  let diffChars = 0;
+  let budgetSkipped = 0;
+  for (const diff of fileDiffs) {
+    if (!diff) continue;
+    if (diffChars + diff.length > maxDiffChars) {
+      budgetSkipped++;
+      continue;
     }
+    out.push(diff);
+    diffChars += diff.length;
   }
-  return out.join("\n");
+
+  console.info(
+    `[azure-webhook] diff built: included=${out.length}/${fileEntries.length} chars=${diffChars} preFiltered=${preFilteredCount} failed=${failedFiles} budgetSkipped=${budgetSkipped}`
+  );
+
+  // Load repository-owned review guidance from the exact source commit under
+  // review. These files are independent of the PR diff, so fetch the folder
+  // explicitly instead of relying on changed-file entries.
+  const rulesQuery = new URLSearchParams({
+    scopePath: `/${PROJECT_RULES_DIR}`,
+    recursionLevel: "Full",
+    includeContentMetadata: "true",
+    "versionDescriptor.version": headCommit,
+    "versionDescriptor.versionType": "commit",
+    "api-version": API_VERSION,
+  });
+  const rulesUrl = `${repoUrl(project, repoId)}/items?${rulesQuery}`;
+  const rulesResponse = await fetch(rulesUrl, {
+    headers: { accept: "application/json", authorization: adoAuthHeader() },
+  });
+  let projectRules: ProjectRuleFile[] = [];
+  if (rulesResponse.status !== 404) {
+    if (!rulesResponse.ok) {
+      const responseText = await rulesResponse.text();
+      throw new Error(`ADO project rules list at ${headCommit.slice(0, 8)} → ${rulesResponse.status}: ${responseText.slice(0, 300)}`);
+    }
+
+    const rulesPayload = await rulesResponse.json();
+    const ruleItems = (Array.isArray(rulesPayload.value) ? rulesPayload.value : [])
+      .filter((item: any) => typeof item?.path === "string" && !item.isFolder)
+      .map((item: any) => ({
+        item,
+        path: String(item.path).replace(/^\/+/, ""),
+      }))
+      .filter(({ item, path }: { item: any; path: string }) =>
+        isProjectRulePath(path) &&
+        !item.contentMetadata?.isBinary &&
+        !(Number.isFinite(item.contentMetadata?.fileSize) && item.contentMetadata.fileSize > MAX_PROJECT_RULE_FILE_BYTES)
+      )
+      .slice(0, MAX_PROJECT_RULE_FILES);
+
+    let ruleCursor = 0;
+    const fetchedRules = new Array<ProjectRuleFile | null>(ruleItems.length);
+    await Promise.all(Array.from({ length: Math.min(4, ruleItems.length) }, async () => {
+      while (true) {
+        const index = ruleCursor++;
+        if (index >= ruleItems.length) return;
+        const { path } = ruleItems[index];
+        try {
+          const content = await fetchItemText(`/${path}`, headCommit, MAX_PROJECT_RULE_FILE_BYTES);
+          if (content !== null && content.trim()) fetchedRules[index] = { path, content };
+        } catch (error) {
+          console.warn(`[azure-webhook] skip project rule ${path}: ${error instanceof Error ? error.message : "unknown error"}`);
+        }
+      }
+    }));
+    projectRules = fetchedRules.filter((rule): rule is ProjectRuleFile => Boolean(rule));
+  }
+
+  console.info(
+    `[azure-webhook] project rules loaded: ${projectRules.length}/${MAX_PROJECT_RULE_FILES} from ${PROJECT_RULES_DIR} at ${headCommit.slice(0, 8)}`
+  );
+  return { diff: out.join("\n"), projectRules };
 }
 
 async function postPrThread(project: string, repoId: string, prId: string, { content, filePath, line, endLine }: { content: string; filePath?: string; line?: number; endLine?: number }) {
@@ -517,14 +665,14 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const diff = await getPullRequestDiff(project, repoId, prId);
+    const { diff, projectRules } = await getPullRequestDiff(project, repoId, prId);
 
     const scannerFindings = scanDiff(parseUnifiedDiffFiles(diff));
     const aiResult = await runAIReview(diff, {
       title,
       body: description,
       user: { login: author },
-    });
+    }, projectRules);
 
     const allFindings = [...scannerFindings, ...(aiResult.findings || [])];
     const failSeverities = ["critical", "high"];

@@ -118,6 +118,15 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
         );
         const data = await res.json();
         const usage = data.usageMetadata || {};
+        const candidate = data.candidates?.[0];
+        const parts = candidate?.content?.parts || [];
+        const responseText = parts
+          .filter((part: any) => typeof part.text === "string" && part.thought !== true)
+          .map((part: any) => part.text)
+          .join("\n");
+        console.info(
+          `[ai] usage provider=${name} model=${data.modelVersion || model} finish=${candidate?.finishReason || "unknown"} prompt=${usage.promptTokenCount ?? "?"} output=${usage.candidatesTokenCount ?? "?"} thoughts=${usage.thoughtsTokenCount ?? "?"} total=${usage.totalTokenCount ?? "?"}`
+        );
         aiDebugLog({
           event: "provider_usage",
           traceId: p.trace?.traceId ?? null,
@@ -130,7 +139,10 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
           thoughtsTokenCount: usage.thoughtsTokenCount ?? null,
           totalTokenCount: usage.totalTokenCount ?? null,
         });
-        return data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        if (candidate?.finishReason === "MAX_TOKENS") {
+          throw new Error("Gemini response was truncated at the output token limit");
+        }
+        return responseText;
       });
     }
     case "openai": {
@@ -323,19 +335,7 @@ export async function runAIReview(
   });
   console.log(`[ai] review generated via "${provider}"`);
 
-  let parsed: any;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    const match = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (match) parsed = JSON.parse(match[1]);
-    else {
-      const first = text.indexOf("{");
-      const last = text.lastIndexOf("}");
-      if (first >= 0 && last > first) parsed = JSON.parse(text.slice(first, last + 1));
-      else throw new Error("Invalid JSON from AI");
-    }
-  }
+  const parsed = parseAiReviewResponse(text);
 
   // 5. Validate and normalize findings: tag platform, drop generated files,
   //    deduplicate identical findings across platforms.
@@ -349,6 +349,60 @@ export async function runAIReview(
     platforms: detection.platforms,
     ruleBundle,
   };
+}
+
+function parseAiReviewResponse(text: string): { summary: string; verdict: string; findings: any[] } {
+  const candidates = new Set<string>();
+  const trimmed = text.trim().replace(/^\uFEFF/, "");
+  if (trimmed) candidates.add(trimmed);
+
+  for (const match of trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (match[1]?.trim()) candidates.add(match[1].trim());
+  }
+
+  // A provider may add a short preamble despite JSON mode. Extract balanced
+  // objects without treating braces inside quoted strings as structure.
+  for (let start = 0; start < trimmed.length; start++) {
+    if (trimmed[start] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let end = start; end < trimmed.length; end++) {
+      const char = trimmed[end];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') inString = true;
+      else if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) {
+        candidates.add(trimmed.slice(start, end + 1));
+        break;
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(candidate);
+      if (
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        typeof value.summary === "string" &&
+        ["approve", "comment", "request_changes"].includes(value.verdict) &&
+        Array.isArray(value.findings)
+      ) {
+        return value;
+      }
+    } catch {
+      // Try the next fenced or balanced JSON candidate.
+    }
+  }
+
+  throw new Error(`AI response did not contain the required review JSON (${text.length} chars)`);
 }
 
 export interface ReviewResult {
