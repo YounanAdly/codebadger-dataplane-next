@@ -1,5 +1,6 @@
 interface RetryOptions {
   model?: string;
+  phase?: string;
   wait?: (milliseconds: number) => Promise<void>;
   traceId?: string;
   reviewFingerprint?: string;
@@ -90,6 +91,7 @@ export async function fetchWithRetries(
     const attemptStartedAt = Date.now();
     debugLog("info", {
       event: "provider_attempt_started",
+      phase: options.phase ?? null,
       traceId: options.traceId ?? null,
       reviewFingerprint: options.reviewFingerprint ?? null,
       provider,
@@ -105,6 +107,7 @@ export async function fetchWithRetries(
     } catch (error) {
       debugLog("error", {
         event: "provider_attempt_transport_error",
+        phase: options.phase ?? null,
         traceId: options.traceId ?? null,
         reviewFingerprint: options.reviewFingerprint ?? null,
         provider,
@@ -119,6 +122,7 @@ export async function fetchWithRetries(
     attempts++;
     debugLog(res.ok ? "info" : "warn", {
       event: "provider_attempt_finished",
+      phase: options.phase ?? null,
       traceId: options.traceId ?? null,
       reviewFingerprint: options.reviewFingerprint ?? null,
       provider,
@@ -142,9 +146,10 @@ export async function fetchWithRetries(
     const delayMs = requestedDelayMs || Math.pow(2, attempt + 1) * 1000 + Math.floor(Math.random() * 800);
     // Never retry sooner than Google asks; leave time for the review to finish.
     if (delayMs > 60_000 || waitedMs + delayMs > 120_000) break;
-    console.warn(`[${provider}] ${lastStatus} — retrying in ${delayMs}ms (retry ${attempt + 1}/${maxRetries})`);
+    console.warn(`[${provider}]${options.phase ? ` ${options.phase}` : ""} ${lastStatus} — retrying in ${delayMs}ms (retry ${attempt + 1}/${maxRetries})`);
     debugLog("warn", {
       event: "provider_retry_scheduled",
+      phase: options.phase ?? null,
       traceId: options.traceId ?? null,
       reviewFingerprint: options.reviewFingerprint ?? null,
       provider,
@@ -161,6 +166,7 @@ export async function fetchWithRetries(
 
   debugLog("error", {
     event: "provider_request_failed",
+    phase: options.phase ?? null,
     traceId: options.traceId ?? null,
     reviewFingerprint: options.reviewFingerprint ?? null,
     provider,
