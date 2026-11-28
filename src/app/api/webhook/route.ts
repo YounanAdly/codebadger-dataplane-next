@@ -31,12 +31,31 @@ import {
   fetchMrHeadSha,
   postMrSummary,
 } from "@/lib/providers/gitlab";
-import { executeReview } from "@/lib/reviewer-core/ai-review";
+import { executeReview, type ReviewTraceContext } from "@/lib/reviewer-core/ai-review";
 import { loadConfig } from "@/lib/reviewer-core/config";
 
 export const maxDuration = 300; // background reviews can take minutes
 
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
+
+interface GitLabWebhookTrace {
+  traceId: string;
+  deliveryId: string | null;
+  eventUuid: string | null;
+  webhookUuid: string | null;
+}
+
+function webhookDebugLog(fields: Record<string, unknown>): void {
+  if (process.env.AI_REQUEST_DEBUG !== "1") return;
+  console.info(JSON.stringify({ source: "gitlab-webhook", ...fields }));
+}
+
+function safeErrorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+    .slice(0, 2_000);
+}
 
 function isAuthConfigured(): boolean {
   return process.env.NODE_ENV !== "production" || !!WEBHOOK_SECRET;
@@ -90,10 +109,37 @@ export async function POST(req: NextRequest) {
 
     if (payload?.object_kind === "merge_request") {
       const startedAt = Date.now();
+      const trace: GitLabWebhookTrace = {
+        traceId: crypto.randomUUID(),
+        deliveryId: req.headers.get("webhook-id") || req.headers.get("idempotency-key"),
+        eventUuid: req.headers.get("x-gitlab-event-uuid"),
+        webhookUuid: req.headers.get("x-gitlab-webhook-uuid"),
+      };
+      const mr = payload.object_attributes;
+      webhookDebugLog({
+        event: "webhook_received",
+        ...trace,
+        action: mr?.action || "open",
+        projectId: payload.project?.id ?? null,
+        mrIid: mr?.iid ?? null,
+        headSha: mr?.last_commit?.id ?? null,
+      });
       after(() =>
-        handleGitLabMergeRequest(payload, startedAt).catch((e) =>
-          console.error("[webhook] unhandled GitLab merge_request review error:", e)
-        )
+        handleGitLabMergeRequest(payload, startedAt, trace).catch((e) => {
+          console.error(JSON.stringify({
+            source: "gitlab-webhook",
+            event: "unhandled_review_error",
+            traceId: trace.traceId,
+            deliveryId: trace.deliveryId,
+            eventUuid: trace.eventUuid,
+            webhookUuid: trace.webhookUuid,
+            action: mr?.action || "open",
+            projectId: payload.project?.id ?? null,
+            mrIid: mr?.iid ?? null,
+            headSha: mr?.last_commit?.id ?? null,
+            error: safeErrorSummary(e),
+          }));
+        })
       );
       return NextResponse.json({ message: "Review queued" }, { status: 202 });
     }
@@ -261,12 +307,19 @@ async function handlePush(payload: any, startedAt: number) {
  * open/reopen/update, report closed/merged state, then report the structured
  * result back to the Control Plane.
  */
-async function handleGitLabMergeRequest(payload: any, startedAt: number) {
+async function handleGitLabMergeRequest(
+  payload: any,
+  startedAt: number,
+  webhookTrace: GitLabWebhookTrace
+) {
   const mr = payload.object_attributes;
   const project = payload.project;
   if (!mr?.iid || !project?.id) return;
   const action: string = mr.action || "open";
   const repositoryId = String(project.id);
+  let revision: string = mr.last_commit?.id || "";
+  let reviewFingerprint = `gitlab:${repositoryId}:${mr.iid}:unknown`;
+  let stage = "starting";
 
   // State transitions never trigger a review — just sync PR state upstream.
   if (action === "close" || action === "merge") {
@@ -278,21 +331,40 @@ async function handleGitLabMergeRequest(payload: any, startedAt: number) {
     return;
   }
   if (!["open", "reopen", "update"].includes(action)) {
+    webhookDebugLog({
+      event: "review_skipped",
+      reason: "unsupported_action",
+      ...webhookTrace,
+      projectId: repositoryId,
+      mrIid: mr.iid,
+      action,
+    });
     return; // approved/unapproved/other actions are not reviews
   }
 
-  const isActive = await checkProjectActive();
-  if (!isActive) {
-    await reportRun({ eventType: `merge_request.${action}`, prNumber: mr.iid, status: "skipped", errorMsg: "Project is inactive" });
-    return;
-  }
-
   try {
+    stage = "check_project_active";
+    const isActive = await checkProjectActive();
+    if (!isActive) {
+      webhookDebugLog({
+        event: "review_skipped",
+        reason: "project_inactive",
+        ...webhookTrace,
+        projectId: repositoryId,
+        mrIid: mr.iid,
+        action,
+      });
+      stage = "report_skipped";
+      await reportRun({ eventType: `merge_request.${action}`, prNumber: mr.iid, status: "skipped", errorMsg: "Project is inactive" });
+      return;
+    }
+
+    stage = "gitlab_credentials";
     const creds = await getGitLabCredentials();
     const author = payload.user || {};
 
-    // Head SHA for revision dedupe — the payload carries the MR's last commit.
-    let revision: string = mr.last_commit?.id || "";
+    // Capture the MR revision so separate deliveries for the same commit can be correlated.
+    stage = "resolve_revision";
     if (!revision) {
       try {
         revision = await fetchMrHeadSha(creds, repositoryId, mr.iid);
@@ -300,19 +372,61 @@ async function handleGitLabMergeRequest(payload: any, startedAt: number) {
         console.warn("[gitlab] head sha fetch failed:", e.message);
       }
     }
+    reviewFingerprint = `gitlab:${repositoryId}:${mr.iid}:${revision || "unknown"}`;
 
+    stage = "fetch_mr_diff";
+    webhookDebugLog({
+      event: "diff_fetch_started",
+      ...webhookTrace,
+      reviewFingerprint,
+      projectId: repositoryId,
+      mrIid: mr.iid,
+      action,
+      revision: revision || null,
+    });
     const diff = await fetchMrDiff(creds, repositoryId, mr.iid);
     const limitedDiff = diff.length > 50000 ? diff.slice(0, 50000) + "\n\n[...truncated...]" : diff;
+    webhookDebugLog({
+      event: "diff_fetch_completed",
+      ...webhookTrace,
+      reviewFingerprint,
+      projectId: repositoryId,
+      mrIid: mr.iid,
+      diffChars: diff.length,
+      submittedDiffChars: limitedDiff.length,
+      diffTruncated: limitedDiff.length < diff.length,
+    });
+
+    stage = "ai_review";
+    webhookDebugLog({
+      event: "review_started",
+      ...webhookTrace,
+      reviewFingerprint,
+      projectId: repositoryId,
+      mrIid: mr.iid,
+      action,
+      revision: revision || null,
+      diffChars: diff.length,
+      submittedDiffChars: limitedDiff.length,
+      diffTruncated: limitedDiff.length < diff.length,
+      elapsedMsBeforeModel: Date.now() - startedAt,
+    });
 
     const fakePr = {
       title: mr.title || `MR !${mr.iid}`,
       user: { login: author.username || author.name || "unknown" },
       body: mr.description || "",
     };
-    const result = await executeReview({ diff: limitedDiff, fakePr, renderComment });
+    const reviewTrace: ReviewTraceContext = {
+      traceId: webhookTrace.traceId,
+      reviewFingerprint,
+    };
+    const result = await executeReview({ diff: limitedDiff, fakePr, renderComment, trace: reviewTrace });
 
+    stage = "publish_summary";
     await postMrSummary(creds, repositoryId, mr.iid, result.summaryMd);
 
+    stage = "report_review";
     const structured = await reportStructuredReview({
       provider: "GITLAB", repositoryId, prNumber: mr.iid,
       revision: revision || `mr-${mr.iid}`, eventType: `merge_request.${action}`,
@@ -328,8 +442,35 @@ async function handleGitLabMergeRequest(payload: any, startedAt: number) {
     if (!structured) {
       await reportRun({ eventType: `merge_request.${action}`, prNumber: mr.iid, verdict: result.verdict, findings: result.allFindings.length, durationMs: Date.now() - startedAt, status: "success" });
     }
-    console.log(`[gitlab] MR !${mr.iid} reviewed: verdict=${result.verdict}, findings=${result.allFindings.length}`);
+    webhookDebugLog({
+      event: "review_completed",
+      ...webhookTrace,
+      reviewFingerprint,
+      projectId: repositoryId,
+      mrIid: mr.iid,
+      action,
+      revision: revision || null,
+      verdict: result.verdict,
+      findings: result.allFindings.length,
+      durationMs: Date.now() - startedAt,
+    });
   } catch (err: any) {
-    await reportRun({ eventType: `merge_request.${action || "open"}`, prNumber: mr.iid ?? null, durationMs: Date.now() - startedAt, status: "failed", errorMsg: String(err.message || err).slice(0, 2000) });
+    const errorMsg = safeErrorSummary(err);
+    console.error(JSON.stringify({
+      source: "gitlab-webhook",
+      event: "review_failed",
+      ...webhookTrace,
+      reviewFingerprint,
+      projectId: repositoryId,
+      mrIid: mr.iid,
+      action,
+      revision: revision || null,
+      stage,
+      durationMs: Date.now() - startedAt,
+      status: typeof err?.status === "number" ? err.status : null,
+      errorName: err instanceof Error ? err.name : "UnknownError",
+      error: errorMsg,
+    }));
+    await reportRun({ eventType: `merge_request.${action || "open"}`, prNumber: mr.iid ?? null, durationMs: Date.now() - startedAt, status: "failed", errorMsg });
   }
 }

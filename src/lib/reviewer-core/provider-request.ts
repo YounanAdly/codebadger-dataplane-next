@@ -1,6 +1,24 @@
 interface RetryOptions {
   model?: string;
   wait?: (milliseconds: number) => Promise<void>;
+  traceId?: string;
+  reviewFingerprint?: string;
+  timeoutMs?: number;
+}
+
+type DebugLevel = "info" | "warn" | "error";
+
+function debugLog(level: DebugLevel, fields: Record<string, unknown>): void {
+  if (process.env.AI_REQUEST_DEBUG !== "1") return;
+  const line = JSON.stringify({ source: "ai-request", ...fields });
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.info(line);
+}
+
+function safeErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]").slice(0, 400);
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -68,8 +86,48 @@ export async function fetchWithRetries(
   let quota: ReturnType<typeof geminiQuota> | undefined;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const res = await doFetch();
+    const attemptNumber = attempt + 1;
+    const attemptStartedAt = Date.now();
+    debugLog("info", {
+      event: "provider_attempt_started",
+      traceId: options.traceId ?? null,
+      reviewFingerprint: options.reviewFingerprint ?? null,
+      provider,
+      model: options.model ?? null,
+      attempt: attemptNumber,
+      maxAttempts: maxRetries + 1,
+      timeoutMs: options.timeoutMs ?? null,
+    });
+
+    let res: Response;
+    try {
+      res = await doFetch();
+    } catch (error) {
+      debugLog("error", {
+        event: "provider_attempt_transport_error",
+        traceId: options.traceId ?? null,
+        reviewFingerprint: options.reviewFingerprint ?? null,
+        provider,
+        model: options.model ?? null,
+        attempt: attemptNumber,
+        durationMs: Date.now() - attemptStartedAt,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+        error: safeErrorMessage(error),
+      });
+      throw error;
+    }
     attempts++;
+    debugLog(res.ok ? "info" : "warn", {
+      event: "provider_attempt_finished",
+      traceId: options.traceId ?? null,
+      reviewFingerprint: options.reviewFingerprint ?? null,
+      provider,
+      model: options.model ?? null,
+      attempt: attemptNumber,
+      status: res.status,
+      ok: res.ok,
+      durationMs: Date.now() - attemptStartedAt,
+    });
     if (res.ok) return res;
 
     lastStatus = res.status;
@@ -85,9 +143,33 @@ export async function fetchWithRetries(
     // Never retry sooner than Google asks; leave time for the review to finish.
     if (delayMs > 60_000 || waitedMs + delayMs > 120_000) break;
     console.warn(`[${provider}] ${lastStatus} — retrying in ${delayMs}ms (retry ${attempt + 1}/${maxRetries})`);
+    debugLog("warn", {
+      event: "provider_retry_scheduled",
+      traceId: options.traceId ?? null,
+      reviewFingerprint: options.reviewFingerprint ?? null,
+      provider,
+      model: options.model ?? null,
+      status: lastStatus,
+      retry: attemptNumber,
+      maxRetries,
+      delayMs,
+      quotaDetail: quota?.detail ?? null,
+    });
     await wait(delayMs);
     waitedMs += delayMs;
   }
+
+  debugLog("error", {
+    event: "provider_request_failed",
+    traceId: options.traceId ?? null,
+    reviewFingerprint: options.reviewFingerprint ?? null,
+    provider,
+    model: options.model ?? null,
+    attempts,
+    status: lastStatus || null,
+    retryDelayMs: requestedDelayMs || null,
+    quotaDetail: quota?.detail ?? null,
+  });
 
   if (lastStatus === 429) {
     const name = options.model ? `${provider} (${options.model})` : provider;

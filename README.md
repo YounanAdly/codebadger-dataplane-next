@@ -1,5 +1,8 @@
 This is the Codrevia review data plane.
 
+For tracing webhook-triggered model requests without logging prompts or diffs,
+see [AI request diagnostics](docs/ai-request-debugging.md).
+
 ## Local CLI reviews
 
 `POST /api/local-review` runs the existing scanner and AI review pipeline on changes supplied by the Codrevia CLI through the control plane. It does not require a pushed branch or a pull request and does not post comments to GitHub or Azure DevOps.

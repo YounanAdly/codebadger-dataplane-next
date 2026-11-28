@@ -28,6 +28,28 @@ import { allProvidersFailed } from "./provider-errors.ts";
 interface AiPrompt {
   system: string;
   user: string;
+  trace?: ReviewTraceContext;
+}
+
+export interface ReviewTraceContext {
+  traceId: string;
+  reviewFingerprint?: string;
+}
+
+function geminiRequestTimeoutMs(): number {
+  const configured = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS);
+  if (!Number.isFinite(configured) || configured <= 0) return 120_000;
+  return Math.min(240_000, Math.max(1_000, Math.floor(configured)));
+}
+
+function aiDebugLog(fields: Record<string, unknown>): void {
+  if (process.env.AI_REQUEST_DEBUG !== "1") return;
+  console.info(JSON.stringify({ source: "ai-review", ...fields }));
+}
+
+function safeAiErrorSummary(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]").slice(0, 800);
 }
 
 const PROVIDER_MODELS: Record<string, string> = {
@@ -68,12 +90,14 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
   switch (name) {
     case "gemini": {
       return withGeminiModel(async (model) => {
+        const timeoutMs = geminiRequestTimeoutMs();
         const res = await fetchWithRetries(name, () =>
           fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${process.env.GEMINI_API_KEY}`,
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
+              signal: AbortSignal.timeout(timeoutMs),
               body: JSON.stringify({
                 systemInstruction: { parts: [{ text: p.system }] },
                 contents: [{ role: "user", parts: [{ text: p.user }] }],
@@ -85,9 +109,27 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
               }),
             }
           ),
-          { model }
+          {
+            model,
+            traceId: p.trace?.traceId,
+            reviewFingerprint: p.trace?.reviewFingerprint,
+            timeoutMs,
+          }
         );
         const data = await res.json();
+        const usage = data.usageMetadata || {};
+        aiDebugLog({
+          event: "provider_usage",
+          traceId: p.trace?.traceId ?? null,
+          reviewFingerprint: p.trace?.reviewFingerprint ?? null,
+          provider: name,
+          model: data.modelVersion || model,
+          responseId: data.responseId || null,
+          promptTokenCount: usage.promptTokenCount ?? null,
+          candidatesTokenCount: usage.candidatesTokenCount ?? null,
+          thoughtsTokenCount: usage.thoughtsTokenCount ?? null,
+          totalTokenCount: usage.totalTokenCount ?? null,
+        });
         return data.candidates?.[0]?.content?.parts?.[0]?.text || "";
       });
     }
@@ -109,8 +151,11 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
               { role: "user", content: p.user },
             ],
           }),
-        })
-      );
+        }), {
+          model: PROVIDER_MODELS.openai,
+          traceId: p.trace?.traceId,
+          reviewFingerprint: p.trace?.reviewFingerprint,
+        });
       const data = await res.json();
       return data.choices?.[0]?.message?.content ?? "";
     }
@@ -130,8 +175,11 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
             system: p.system,
             messages: [{ role: "user", content: p.user }],
           }),
-        })
-      );
+        }), {
+          model: PROVIDER_MODELS.anthropic,
+          traceId: p.trace?.traceId,
+          reviewFingerprint: p.trace?.reviewFingerprint,
+        });
       const data = await res.json();
       return (
         (data.content || [])
@@ -161,8 +209,11 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
               ],
             }),
           }
-        )
-      );
+        ), {
+          model: process.env.AZURE_OPENAI_DEPLOYMENT || "azure-openai",
+          traceId: p.trace?.traceId,
+          reviewFingerprint: p.trace?.reviewFingerprint,
+        });
       const data = await res.json();
       return data.choices?.[0]?.message?.content ?? "";
     }
@@ -174,6 +225,12 @@ async function callProvider(name: string, p: AiPrompt): Promise<string> {
 /** Try the provider chain in order; fail only when every provider failed. */
 async function callAiReview(p: AiPrompt): Promise<{ text: string; provider: string }> {
   const chain = providerChain();
+  aiDebugLog({
+    event: "provider_chain_selected",
+    traceId: p.trace?.traceId ?? null,
+    reviewFingerprint: p.trace?.reviewFingerprint ?? null,
+    providers: chain,
+  });
   if (chain.length === 0) {
     throw new Error(
       "No AI provider configured — set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or the Azure OpenAI variables."
@@ -186,9 +243,18 @@ async function callAiReview(p: AiPrompt): Promise<{ text: string; provider: stri
       if (!text.trim()) throw new Error("empty response");
       return { text, provider: name };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[ai] provider "${name}" failed → trying next: ${message}`);
       const status = error instanceof Error && "status" in error && typeof error.status === "number" ? error.status : undefined;
+      const message = safeAiErrorSummary(error);
+      aiDebugLog({
+        event: "provider_failed",
+        traceId: p.trace?.traceId ?? null,
+        reviewFingerprint: p.trace?.reviewFingerprint ?? null,
+        provider: name,
+        status: status ?? null,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+        error: message,
+      });
+      console.error(`[ai] provider "${name}" failed → trying next: ${message}`);
       failures.push({ provider: name, message, status });
     }
   }
@@ -199,7 +265,8 @@ export async function runAIReview(
   diff: string,
   pr: { title: string; user?: { login?: string }; body?: string | null },
   projectRules: ProjectRuleFile[] = [],
-  repoRoot: string = process.cwd()
+  repoRoot: string = process.cwd(),
+  trace?: ReviewTraceContext
 ): Promise<{
   summary: string;
   verdict: string;
@@ -235,11 +302,24 @@ export async function runAIReview(
     companyName: COMPANY_NAME,
   });
 
+  aiDebugLog({
+    event: "prompt_built",
+    traceId: trace?.traceId ?? null,
+    reviewFingerprint: trace?.reviewFingerprint ?? null,
+    diffChars: diff.length,
+    systemPromptChars: systemPrompt.length,
+    userPromptChars: userPrompt.length,
+    totalPromptChars: systemPrompt.length + userPrompt.length,
+    rulesChars: ruleBundle.text.length,
+    ruleFileCount: ruleBundle.commonRuleFiles.length + ruleBundle.platformRuleFiles.length + ruleBundle.repoRuleFiles.length,
+  });
+
   // 4. Call the AI review engine through the provider chain (primary provider
   //    first, then fallbacks on missing keys / exhausted quota / transient 5xx).
   const { text, provider } = await callAiReview({
     system: systemPrompt,
     user: userPrompt,
+    trace,
   });
   console.log(`[ai] review generated via "${provider}"`);
 
@@ -290,14 +370,16 @@ export async function executeReview({
   fakePr,
   renderComment,
   projectRules = [],
+  trace,
 }: {
   diff: string;
   fakePr: { title: string; user?: { login?: string }; body?: string | null };
   renderComment: (f: any) => string;
   projectRules?: ProjectRuleFile[];
+  trace?: ReviewTraceContext;
 }): Promise<ReviewResult> {
   const scannerFindings = scanDiff(parseUnifiedDiffFiles(diff));
-  const aiResult = await runAIReview(diff, fakePr, projectRules);
+  const aiResult = await runAIReview(diff, fakePr, projectRules, undefined, trace);
   const allFindings = [...scannerFindings, ...(aiResult.findings || [])];
 
   const failSeverities = ["critical", "high"];
