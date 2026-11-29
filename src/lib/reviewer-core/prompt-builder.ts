@@ -9,7 +9,7 @@
  *   PR metadata → PULL-REQUEST CHANGES   (user prompt)
  */
 import type { Platform, PlatformDetectionResult } from "./platform-detector.ts";
-import type { RepoReviewConfig } from "./rule-loader";
+import type { RepoReviewConfig } from "./rule-loader.ts";
 
 const SEVERITY_GUIDE = `- **critical**: exploitable vulnerabilities, hardcoded secrets, data loss, crashes on main paths.
 - **high**: broken behavior, missing auth/validation, resource leaks, missing error handling.

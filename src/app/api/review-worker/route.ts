@@ -1,74 +1,44 @@
 // src/app/api/review-worker/route.ts
 /**
- * Cron recovery worker — Vercel cron invokes this endpoint via GET with
- * `Authorization: Bearer CRON_SECRET` (documented behavior); POST is retained
- * for local/manual invocation with the same secret. One job claimed per
- * invocation; the advisory-lock-guarded claim on the control plane makes
- * concurrent invocations safe.
+ * Cron recovery worker — thin HTTP dispatcher. External schedulers (e.g.
+ * cron-job.org) invoke it via GET with `Authorization: Bearer CRON_SECRET`;
+ * POST is retained for local/manual invocation with the same secret.
  *
- * WORKER_DISABLED=1 turns every invocation into a no-op (rollback lever).
+ * The handler claims at most ONE job (atomic on the control plane) and hands
+ * execution to Next.js `after()` (waitUntil) — the HTTP response returns in
+ * 1–2 seconds while the review continues in the same Vercel Function
+ * invocation, subject only to maxDuration. External-scheduler connection
+ * termination does not affect the registered callback.
+ *
+ * Temporary Hobby limits: maxDuration = 300 (revert to 800 on the dedicated
+ * server, together with REVIEW_TIME_BUDGET_MS). WORKER_DISABLED=1 no-ops.
  */
 import { NextRequest, NextResponse } from "next/server";
-import crypto from "node:crypto";
-import { claimNextReviewJob } from "@/lib/control-plane";
-import { runReviewJob, type ProviderReviewAdapter, type ReviewJobSpec } from "@/lib/review-jobs/runner";
-import { createGithubAdapter } from "@/lib/review-jobs/github-job";
-import { createGitLabAdapter } from "@/lib/review-jobs/gitlab-job";
-import { createAzureAdapter } from "@/lib/review-jobs/azure-job";
+import { after } from "next/server";
+import { dispatchNextWorkerJob, workerAuthorized } from "@/lib/review-jobs/worker-dispatcher";
 
-export const maxDuration = 800;
+// Temporary Hobby cap (300s max on Hobby); restore 800 on Pro/dedicated.
+export const maxDuration = 300;
 
 function authorized(request: NextRequest): boolean {
-  const secret = process.env.CRON_SECRET;
-  if (!secret) return process.env.NODE_ENV !== "production";
-  const authHeader = request.headers.get("authorization") || "";
-  if (!authHeader.startsWith("Bearer ")) return false;
-  const provided = authHeader.slice("Bearer ".length);
-  const a = Buffer.from(provided);
-  const b = Buffer.from(secret);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-function buildAdapter(spec: ReviewJobSpec): ProviderReviewAdapter {
-  switch (spec.provider) {
-    case "GITHUB": return createGithubAdapter(spec);
-    case "GITLAB": return createGitLabAdapter(spec);
-    case "AZURE_DEVOPS": return createAzureAdapter(spec);
-  }
+  return workerAuthorized(request);
 }
 
 async function processOne(): Promise<NextResponse> {
   if (process.env.WORKER_DISABLED === "1") {
-    return NextResponse.json({ claimed: false, reason: "worker_disabled" });
+    return NextResponse.json({ ok: true, claimed: false, reason: "worker_disabled" });
   }
-  const claim = await claimNextReviewJob();
-  if (!claim.claimed || !claim.run || !claim.leaseToken || !claim.runId) {
-    return NextResponse.json({ claimed: false, reason: claim.reason ?? "empty" });
-  }
-  const claimedRunId: string = claim.runId;
-
-  const run = claim.run;
-  const jobPayload = (run.jobPayload ?? {}) as Record<string, unknown>;
-  const spec: ReviewJobSpec = {
-    provider: (run.provider as ReviewJobSpec["provider"]) ?? "GITHUB",
-    repositoryId: run.repositoryId ?? "",
-    prNumber: run.prNumber ?? 0,
-    headSha: (jobPayload.provisionalRevision as string | undefined) ?? run.revision ?? "",
-    eventType: run.eventType,
-    traceId: run.traceId,
-    jobPayload,
-  };
-
-  const outcome = await runReviewJob({
-    spec,
-    adapter: buildAdapter(spec),
-    runId: claimedRunId,
-    initialLease: { runId: claimedRunId, leaseToken: claim.leaseToken, leaseEpoch: claim.leaseEpoch ?? 0 },
+  const result = await dispatchNextWorkerJob((work) => {
+    // Registered BEFORE the response is sent — waitUntil keeps this invocation
+    // alive until the review settles, independently of the caller's socket.
+    after(() => work());
   });
-  return NextResponse.json({ claimed: true, runId: claimedRunId, outcome });
+  const status = result.ok ? 200 : 500;
+  return NextResponse.json(result, { status });
 }
 
-/** Vercel cron entry (GET + Bearer CRON_SECRET). */
+/** Vercel-cron-compatible entry (GET + Bearer CRON_SECRET) — also the target
+ *  of the temporary external scheduler while on Hobby. */
 export async function GET(request: NextRequest) {
   if (!authorized(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

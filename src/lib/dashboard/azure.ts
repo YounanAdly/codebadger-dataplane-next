@@ -5,8 +5,8 @@
 // fresh Entra Bearer token (legacy PAT fallback) the review runner uses,
 // resolved through the Control Plane credentials endpoint.
 
-import { getAzureDevOpsToken } from "@/lib/control-plane";
-import { FINGERPRINT_REGEX, isSummaryComment, severityCountsFromBody } from "@/lib/branding";
+import { getAzureDevOpsToken } from "../control-plane.ts";
+import { FINGERPRINT_REGEX, isSummaryComment, severityCountsFromBody } from "../branding.ts";
 
 const API_VERSION = "7.1-preview.1";
 

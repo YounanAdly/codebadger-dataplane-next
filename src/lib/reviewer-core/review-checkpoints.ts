@@ -20,6 +20,11 @@ export const BATCHING_VERSION = "v5.1";
 
 export type ReviewEvent = {
   event: string;
+  /** Stable per-run idempotency key — duplicate submissions are dropped. */
+  idempotencyKey?: string | null;
+  stage?: string | null;
+  state?: string | null;
+  attemptId?: string | null;
   phase?: string | null;
   batchIndex?: number | null;
   batchCount?: number | null;
@@ -70,6 +75,17 @@ export interface ResumeState {
 export interface ReviewRunHooks {
   /** Telemetry — best-effort; failures never break the review. */
   onEvent?: (event: ReviewEvent) => void;
+  /**
+   * CRITICAL event persistence (V5.2) — awaited; MUST throw on persistence
+   * failure after bounded retries. Stage advancement gates on it: a lost
+   * critical event stops the run (interrupted) rather than faking progress.
+   * No-op when the run has no durable row (e.g. local reviews).
+   */
+  criticalEvent?: (event: ReviewEvent, idempotencyKey: string) => Promise<void>;
+  /** Prior AI attempt outcome for (batch, phase): 'unknown' means a previous
+   *  run sent the request but never durably recorded a result — a replacement
+   *  request requires explicit user confirmation (V5.2 §3). */
+  attemptOutcome?: (batchIndex: number, phase: "review" | "integration") => "unknown" | "confirmed" | "completed" | "failed" | "rejected" | "none";
   /** Caller-computed revision fingerprint (from the SAME submitted diff) —
    *  combined with the engine's configHash forms the checkpoint identity. */
   identity?: { revisionFingerprint: string };
@@ -87,6 +103,11 @@ export interface ReviewRunHooks {
   onJsonRejected?: (batchIndex: number, phase: "review" | "integration", errorClass: string) => void;
   /** Prior JSON rejection attempts for this identity (from the CP ledger). */
   jsonAttempts?: (batchIndex: number, phase: "review" | "integration") => number;
+}
+
+/** Stable idempotency keys for critical lifecycle events. */
+export function eventKey(...parts: Array<string | number>): string {
+  return parts.join(":");
 }
 
 export interface CheckpointIdentity {

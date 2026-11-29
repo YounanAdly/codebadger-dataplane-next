@@ -6,7 +6,7 @@
  */
 import { getGitLabCredentials, fetchMrDiff, postMrSummary, api } from "../providers/gitlab.ts";
 import { renderComment } from "../providers/github.ts";
-import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner";
+import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner.ts";
 
 const MARKER_HTML = (marker: string) => `<!-- ${marker} -->`;
 

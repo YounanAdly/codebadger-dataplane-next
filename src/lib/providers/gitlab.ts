@@ -7,9 +7,9 @@
 import {
   SUMMARY_MARKER,
   isSummaryComment,
-} from "@/lib/branding";
-import { getGitLabToken } from "@/lib/control-plane";
-import { renderComment } from "@/lib/providers/github";
+} from "../branding.ts";
+import { getGitLabToken } from "../control-plane.ts";
+import { renderComment } from "./github.ts";
 
 export interface GitLabCredentials {
   token: string;

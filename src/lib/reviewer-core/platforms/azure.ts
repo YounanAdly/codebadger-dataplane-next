@@ -5,7 +5,7 @@ import {
   COMPANY_NAME,
   BOT_NAME,
   isSummaryComment,
-} from '@/lib/branding';
+} from '../../branding.ts';
 
 const API_VERSION = '7.1-preview.1';
 

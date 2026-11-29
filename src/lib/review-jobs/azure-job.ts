@@ -15,7 +15,7 @@ import {
   hasBotFooter, isSummaryComment, isValidSuggestion,
 } from "../branding.ts";
 import { fingerprintOf } from "../reviewer-core/review-runner.ts";
-import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner";
+import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner.ts";
 
 const API_VERSION = "7.1-preview.1";
 

@@ -2,7 +2,7 @@
 // computes the verdict client-side (never trusts the model to decide fail/pass),
 // and renders comments with ```suggestion blocks for the native Apply button.
 
-import { LOGO_URL, COMPANY_NAME, BOT_NAME, isValidSuggestion } from '@/lib/branding';
+import { LOGO_URL, COMPANY_NAME, BOT_NAME, isValidSuggestion } from '../branding.ts';
 
 const SEVERITY_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 const SEVERITY_ICON: Record<string, string> = {

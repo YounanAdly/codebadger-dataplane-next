@@ -18,8 +18,10 @@ import { executeReview, type ReviewResult } from "../reviewer-core/ai-review.ts"
 import type { ProjectRuleFile } from "../reviewer-core/project-rules.ts";
 import { diffStats, telemetryFindings } from "../review-telemetry.ts";
 import {
+  bindReviewJob,
   claimReviewJob,
   acquirePublishIntent,
+  appendCriticalReviewEvent,
   confirmPublish,
   resetPublish,
   createReviewTelemetrySink,
@@ -38,6 +40,16 @@ const PUBLISH_INTENT_TTL_MS = numEnv("PUBLISH_INTENT_TTL_MS", 120_000);
 const RECONCILE_RECHECK_DELAY_MS = numEnv("RECONCILE_RECHECK_DELAY_MS", 20_000);
 const RECONCILE_MAX_ROUNDS = numEnv("RECONCILE_MAX_ROUNDS", 3);
 const JSON_RETRY_MAX = numEnv("REVIEW_JSON_RETRY_MAX", 3);
+
+/**
+ * Soft time budget for one review run. Default 240s = Hobby-safe: it fires
+ * the InterruptedError BEFORE the hard 300s Function limit, leaving ~60s for
+ * diff/publish/finalize tails. On Pro/dedicated (maxDuration 800) set
+ * REVIEW_TIME_BUDGET_MS=740000 via env for the full window.
+ */
+export function timeBudgetMs(): number {
+  return numEnv("REVIEW_TIME_BUDGET_MS", 240_000);
+}
 
 function numEnv(name: string, fallback: number): number {
   const v = Number(process.env[name]);
@@ -97,95 +109,31 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
   const { spec, adapter } = ctx;
   const startedAt = Date.now();
 
-  // ── Freshness BEFORE claim: never spend tokens on a stale revision ──
-  const refs = await adapter.fetchCurrentRefs();
-  if (!refs) {
-    // Provider API unavailable — leave the job queued; cron retries later.
-    console.warn(`[review-job] ${spec.provider} PR #${spec.prNumber}: provider unavailable — leaving job queued`);
-    return { status: "interrupted", reason: "provider_unavailable" };
-  }
-  if (spec.headSha && refs.headSha && refs.headSha !== spec.headSha) {
-    // The payload head is no longer current. Mark this run stale and make
-    // sure the CURRENT revision is durably queued for review.
-    if (ctx.runId) {
-      const claim = await claimReviewJob({ runId: ctx.runId, providerVerified: false });
-      if (claim.claimed && claim.leaseToken) {
-        await supersedeRun(
-          { runId: ctx.runId, leaseToken: claim.leaseToken, leaseEpoch: claim.leaseEpoch! },
-          `stale revision: PR head is now ${refs.headSha.slice(0, 12)}`
-        );
-      } else if (claim.reason === "already_running") {
-        // A newer revision's review is already active — nothing to do.
-        return { status: "superseded", reason: "stale_revision" };
-      }
-    }
-    await registerReviewJob({
-      provider: spec.provider,
-      repositoryId: spec.repositoryId,
-      prNumber: spec.prNumber,
-      provisionalRevision: refs.headSha,
-      eventType: spec.eventType,
-      traceId: spec.traceId ?? null,
-      jobPayload: { ...(spec.jobPayload ?? {}), provisionalRevision: refs.headSha },
-    }).catch(() => null);
-    return { status: "superseded", reason: "stale_revision" };
-  }
-
-  // ── Build diff → canonical identity → claim ──
-  const built = await adapter.buildDiff({ headSha: refs.headSha, baseSha: refs.baseSha });
-  const diff = built.diff;
-  if (!diff.trim()) {
-    if (ctx.runId) {
-      const claim = await claimReviewJob({ runId: ctx.runId, providerVerified: true });
-      if (claim.claimed && claim.leaseToken) {
-        await supersedeRun({ runId: ctx.runId, leaseToken: claim.leaseToken, leaseEpoch: claim.leaseEpoch! }, "no readable diff");
-      }
-    }
-    return { status: "skipped", reason: "empty_diff" };
-  }
-
-  const revisionFingerprint = computeRevisionFingerprint({
-    provider: spec.provider,
-    repositoryId: spec.repositoryId,
-    prNumber: spec.prNumber,
-    diff,
-  });
-  // Full canonical identity BEFORE claiming — same rule loading + model
-  // resolution as the engine, so dedup (success/permanent) runs pre-token.
-  const { computeReviewConfigHash } = await import("../reviewer-core/ai-review.ts");
-  const configHash = await computeReviewConfigHash({ diff, projectRules: built.projectRules ?? [] });
-  const canonical: CanonicalIdentityPayload = {
-    revisionFingerprint,
-    configHash,
-    externalEventId: canonicalExternalEventId(spec, revisionFingerprint, configHash),
-    reviewedHeadSha: refs.headSha,
-    reviewedBaseSha: refs.baseSha ?? null,
-    reviewedStartSha: refs.startSha ?? null,
-    reviewedIterationId: refs.iterationId ?? null,
-  };
-
-  // ── Claim (canonical attach + sibling supersede) ──
+  // ── V5.2 §6: claim FIRST — the worker owns a valid lease before ANY early
+  //    stage (job_claimed, diff building, rules, identity) is recorded. ──
   let lease: { runId: string; leaseToken: string; leaseEpoch: number } | null = null;
-  if (ctx.runId) {
+  let claimedRunId: string | null = null;
+  let claimRecovered = false;
+  const effectiveRunId = ctx.initialLease?.runId ?? ctx.runId ?? null;
+  if (effectiveRunId) {
     const claim = await claimReviewJob({
-      runId: ctx.runId,
+      runId: effectiveRunId,
       leaseToken: ctx.initialLease?.leaseToken ?? null,
-      providerVerified: true,
+      providerVerified: false,
       traceId: spec.traceId ?? null,
-      canonical,
     });
-    if (!claim.claimed) {
-      if (claim.reason === "pr_busy" || claim.reason === "already_running") {
-        return { status: "skipped", reason: claim.reason };
-      }
-      if (claim.reason === "capacity") {
-        return { status: "interrupted", reason: "capacity" };
-      }
+    if (!claim.claimed || !claim.leaseToken || !claim.runId) {
+      if (claim.reason === "already_running") return { status: "skipped", reason: "already_running" };
+      if (claim.reason === "capacity") return { status: "interrupted", reason: "capacity" };
+      if (claim.reason === "failed_requires_user_resume") return { status: "skipped", reason: "failed_requires_user_resume" };
       return { status: "skipped", reason: claim.reason ?? "claim_refused" };
     }
-    lease = { runId: claim.runId!, leaseToken: claim.leaseToken!, leaseEpoch: claim.leaseEpoch! };
+    lease = { runId: claim.runId, leaseToken: claim.leaseToken, leaseEpoch: claim.leaseEpoch ?? 0 };
+    claimedRunId = claim.runId;
+    claimRecovered = claim.recovered === true;
   } else if (ctx.initialLease) {
     lease = { ...ctx.initialLease };
+    claimedRunId = ctx.initialLease.runId;
   }
 
   // Lease loss → abort in-flight AI calls + publish calls immediately.
@@ -205,25 +153,147 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
     : null;
 
   const sink = createReviewTelemetrySink(() => (leaseOwned && lease ? { ...lease } : null));
+  /** CRITICAL channel (V5.2 §2A): awaited, bounded-retry, throws on loss. */
+  const emitCritical = async (event: ReviewEvent, key: string): Promise<void> => {
+    if (!lease) return; // non-job runs have no durable record
+    try {
+      await appendCriticalReviewEvent(lease, event as Record<string, unknown>, `${lease.runId}:${key}`);
+    } catch (error) {
+      // V5.2 §2A: critical persistence loss STOPS stage progression — the run
+      // becomes interrupted (retryable) instead of faking completion.
+      throw new InterruptedError(
+        error instanceof Error ? `critical event persistence lost: ${error.message}` : "critical event persistence lost",
+        event.phase ?? "telemetry"
+      );
+    }
+  };
   let batchesCompleted = 0;
   let batchesTotal = 0;
   const jsonAttempts = new Map<string, number>();
+  const attemptOutcome = new Map<string, string>();
 
   try {
-    // ── Review with checkpoint hooks ──
+    // ── Durable claim + recovery record ──
+    await emitCritical(
+      { event: "job_claimed", stage: "lifecycle", state: "started", provider: spec.provider, detail: ctx.initialLease ? "cron dispatch" : "webhook dispatch" },
+      `claim:${lease?.leaseEpoch ?? 0}`
+    );
+    if (claimRecovered) {
+      await emitCritical(
+        { event: "recovery_detected", stage: "lifecycle", state: "started", detail: "previous worker died — lease expired; resuming from checkpoints" },
+        `recovery:${lease?.leaseEpoch ?? 0}`
+      );
+    }
+
+    // ── Freshness gate (after claim; stale runs are superseded by SELF) ──
+    const refs = await adapter.fetchCurrentRefs();
+    if (!refs) {
+      await emitCritical({ event: "freshness_blocked", stage: "freshness", state: "interrupted", detail: "provider unavailable" }, `freshness:unavailable:${lease?.leaseEpoch ?? 0}`).catch(() => null);
+      await finalize(lease, "interrupted", { failedPhase: "freshness", errorMsg: "provider unavailable — checkpoints preserved" });
+      return { status: "interrupted", reason: "provider_unavailable" };
+    }
+    if (spec.headSha && refs.headSha && refs.headSha !== spec.headSha) {
+      await emitCritical(
+        { event: "freshness_blocked", stage: "freshness", state: "failed", detail: `stale revision: PR head is now ${refs.headSha.slice(0, 12)}` },
+        `freshness:stale:${lease?.leaseEpoch ?? 0}`
+      ).catch(() => null);
+      if (lease) {
+        await supersedeRun(lease, `stale revision: PR head is now ${refs.headSha.slice(0, 12)}`);
+        lease = null;
+      }
+      await registerReviewJob({
+        provider: spec.provider,
+        repositoryId: spec.repositoryId,
+        prNumber: spec.prNumber,
+        provisionalRevision: refs.headSha,
+        eventType: spec.eventType,
+        traceId: spec.traceId ?? null,
+        jobPayload: { ...(spec.jobPayload ?? {}), provisionalRevision: refs.headSha },
+      }).catch(() => null);
+      return { status: "superseded", reason: "stale_revision" };
+    }
+    await emitCritical({ event: "freshness_completed", stage: "freshness", state: "completed", detail: `head ${refs.headSha.slice(0, 12)}` }, `freshness:ok:${lease?.leaseEpoch ?? 0}`);
+
+    // ── Diff building (durable stage) ──
+    await emitCritical({ event: "diff_started", stage: "diff", state: "started" }, `diff:started:${lease?.leaseEpoch ?? 0}`);
+    const built = await adapter.buildDiff({ headSha: refs.headSha, baseSha: refs.baseSha });
+    const diff = built.diff;
+    if (!diff.trim()) {
+      await emitCritical({ event: "diff_completed", stage: "diff", state: "skipped", detail: "no readable diff" }, `diff:empty:${lease?.leaseEpoch ?? 0}`).catch(() => null);
+      if (lease) {
+        await supersedeRun(lease, "no readable diff");
+        lease = null;
+      }
+      return { status: "skipped", reason: "empty_diff" };
+    }
+    await emitCritical({ event: "diff_completed", stage: "diff", state: "completed", detail: `${diff.length} chars` }, `diff:done:${lease?.leaseEpoch ?? 0}`);
+
+    // ── Rules + canonical identity (durable stages) ──
+    const revisionFingerprint = computeRevisionFingerprint({
+      provider: spec.provider,
+      repositoryId: spec.repositoryId,
+      prNumber: spec.prNumber,
+      diff,
+    });
+    const { computeReviewConfigHash } = await import("../reviewer-core/ai-review.ts");
+    const configHash = await computeReviewConfigHash({ diff, projectRules: built.projectRules ?? [] });
+    await emitCritical(
+      { event: "identity_computed", stage: "identity", state: "completed", detail: `fp=${revisionFingerprint.slice(0, 10)} cfg=${configHash.slice(0, 10)}` },
+      `identity:${lease?.leaseEpoch ?? 0}`
+    );
+    const canonical: CanonicalIdentityPayload = {
+      revisionFingerprint,
+      configHash,
+      externalEventId: canonicalExternalEventId(spec, revisionFingerprint, configHash),
+      reviewedHeadSha: refs.headSha,
+      reviewedBaseSha: refs.baseSha ?? null,
+      reviewedStartSha: refs.startSha ?? null,
+      reviewedIterationId: refs.iterationId ?? null,
+    };
+
+    // ── Bind canonical identity atomically under the SAME lease (V5.2 §6) ──
+    if (claimedRunId && lease) {
+      const bound = await bindReviewJob({
+        runId: claimedRunId,
+        leaseToken: lease.leaseToken,
+        leaseEpoch: lease.leaseEpoch,
+        traceId: spec.traceId ?? null,
+        canonical,
+      });
+      if (!bound.bound) {
+        if (bound.reason === "already_running" || bound.reason === "already_completed" || bound.reason === "permanent_failure") {
+          return { status: "skipped", reason: bound.reason };
+        }
+        return { status: "skipped", reason: bound.reason ?? "bind_refused" };
+      }
+      if (bound.switched && bound.runId && bound.leaseToken) {
+        // Execution switched to the canonical row — adopt its lease.
+        lease = { runId: bound.runId, leaseToken: bound.leaseToken, leaseEpoch: bound.leaseEpoch ?? lease.leaseEpoch };
+      }
+      leaseOwned = true;
+    }
+
+      // ── Review with checkpoint hooks ──
     const fakePr = await adapter.fetchPrMetadata();
     const hooks: ReviewRunHooks = {
       identity: { revisionFingerprint },
       externalAbort: leaseAbort.signal,
-      timeBudgetMs: numEnv("REVIEW_TIME_BUDGET_MS", 740_000),
+      timeBudgetMs: timeBudgetMs(),
       onEvent: (event: ReviewEvent) => {
         sink.event(event);
         if (["batch_completed", "batch_failed", "plan_saved", "plan_restored", "run_started", "integration_completed", "batch_restored"].includes(event.event)) {
           void sink.flush();
         }
       },
+      // CRITICAL channel (V5.2 §2A): awaited + bounded retry + throws on loss.
+      criticalEvent: async (event, key) => {
+        if (!lease) return;
+        await appendCriticalReviewEvent(lease, event as Record<string, unknown>, `${lease.runId}:${key}`);
+      },
+      attemptOutcome: (batchIndex, phase) => (attemptOutcome.get(`${phase}:${batchIndex}`) as any) ?? "none",
       onJsonRejected: (batchIndex, phase) => {
         jsonAttempts.set(`${phase}:${batchIndex}`, (jsonAttempts.get(`${phase}:${batchIndex}`) ?? 0) + 1);
+        attemptOutcome.set(`${phase}:${batchIndex}`, "rejected");
         if (lease) {
           void saveReviewCheckpoints({
             runId: lease.runId,
@@ -250,9 +320,13 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
           configHash: identity.configHash,
         }).catch(() => null);
         if (!loaded) return null;
-        // Seed the JSON contract attempt ledger (cross-run budget).
+        // Seed the JSON contract attempt ledger (cross-run budget) and the
+        // AI-attempt outcome map (uncertainty gate, V5.2 §3).
         for (const row of loaded.jsonAttempts ?? []) {
           jsonAttempts.set(`${row.phase}:${row.batchIndex}`, row.attempts);
+        }
+        for (const row of loaded.aiAttempts ?? []) {
+          attemptOutcome.set(`${row.phase}:${row.batchIndex}`, row.lastOutcome ?? "none");
         }
         return {
           plan: loaded.plan
@@ -274,7 +348,9 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         };
       },
       savePlan: async (plan, identity) => {
-        await saveReviewCheckpoints({
+        // V5.2 §5: plan checkpoint + plan_saved event atomically; persistence
+        // failure STOPS the run (engine escalates to InterruptedError).
+        const saved = await saveReviewCheckpoints({
           runId: lease!.runId,
           leaseToken: lease!.leaseToken,
           leaseEpoch: lease!.leaseEpoch,
@@ -283,9 +359,19 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
           checkpoints: [],
           plan: { groups: plan.groups, batchFileIds: plan.batchFileIds, source: plan.source, provider: spec.provider },
         });
+        if (saved.stale) {
+          leaseOwned = false;
+          leaseAbort.abort(new LeaseLostError("plan_save_rejected"));
+        }
+        if (!saved.ok && !saved.stale) {
+          throw new InterruptedError("plan persistence failed", "planning");
+        }
       },
       saveBatch: async (batch, identity) => {
-        const saved = await saveReviewCheckpoints({
+        // V5.2 §5: checkpoint + batch_completed event in ONE transaction;
+        // persistence failure STOPS the run — the batch is re-executed on
+        // resume (never marked completed without a durable checkpoint).
+        const persist = () => saveReviewCheckpoints({
           runId: lease!.runId,
           leaseToken: lease!.leaseToken,
           leaseEpoch: lease!.leaseEpoch,
@@ -298,10 +384,35 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
             payload: batch.payload,
             provider: batch.provider ?? spec.provider,
           }],
+          events: [{
+            event: batch.checkpointType === "integration" ? "integration_completed" : "batch_completed",
+            stage: batch.checkpointType === "integration" ? "integration" : "batch",
+            state: "completed",
+            phase: batch.checkpointType === "integration" ? "integration" : "review",
+            batchIndex: batch.checkpointType === "integration" ? 0 : batch.batchIndex,
+            batchCount: batch.batchCount,
+            provider: batch.provider ?? spec.provider,
+            findings: Array.isArray(batch.payload.findings) ? batch.payload.findings.length : null,
+            idempotencyKey: `${batch.checkpointType}:${batch.batchIndex}:completed`,
+          }],
+          attemptLedger: [{
+            batchIndex: batch.checkpointType === "integration" ? 0 : batch.batchIndex,
+            phase: batch.checkpointType === "integration" ? "integration" : "review",
+            outcome: "completed",
+          }],
         });
+        let saved = await persist();
+        if (!saved.ok && !saved.stale) saved = await persist(); // one bounded retry
         if (saved.stale) {
           leaseOwned = false;
           leaseAbort.abort(new LeaseLostError("checkpoint_write_rejected"));
+        }
+        if (!saved.ok) {
+          throw new InterruptedError(
+            batch.checkpointType === "integration" ? "integration persistence failed" : `batch ${batch.batchIndex} persistence failed`,
+            batch.checkpointType === "integration" ? "integration" : "review",
+            batch.checkpointType === "integration" ? undefined : batch.batchIndex
+          );
         }
         if (batch.checkpointType === "batch") {
           batchesCompleted = Math.max(batchesCompleted, batch.batchIndex);
@@ -310,17 +421,6 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         }
       },
     };
-
-    const canonical = (configHash: string): CanonicalIdentityPayload => ({
-      revisionFingerprint,
-      configHash,
-      externalEventId: canonicalExternalEventId(spec, revisionFingerprint, configHash),
-      reviewedHeadSha: refs.headSha,
-      reviewedBaseSha: refs.baseSha ?? null,
-      reviewedStartSha: refs.startSha ?? null,
-      reviewedIterationId: refs.iterationId ?? null,
-    });
-    void canonical;
 
     let result: ReviewResult;
     try {
@@ -411,7 +511,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
           if (found.found) {
             await confirmPublish({ runId: lease.runId }, { leaseToken: lease.leaseToken, leaseEpoch: lease.leaseEpoch }, found.ref ?? null);
           }
-          return await finishSuccess(lease, result, marker, startedAt);
+          return await finishSuccess(lease, result, marker, startedAt, undefined, { revisionFingerprint, configHash, diff });
         }
         // intent_pending / lock-held / attempts_exhausted → interrupted; cron
         // re-claims and reconciles the holder per protocol.
@@ -428,7 +528,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
       // Uncertain outcome (timeout/lost response) → reconcile, never blind reset.
       const resolved = await reconcileOwnPublish(lease, marker, adapter);
       if (resolved === "found") {
-        return await finishSuccess(lease, result, marker, startedAt);
+        return await finishSuccess(lease, result, marker, startedAt, undefined, { revisionFingerprint, configHash, diff });
       }
       if (resolved === "absent" && lease) {
         // Publish FAILED with proven absence — a retry-able transient failure.
@@ -454,7 +554,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
       }
     }
 
-    return await finishSuccess(lease, result, marker, startedAt, publishRef);
+    return await finishSuccess(lease, result, marker, startedAt, publishRef, { revisionFingerprint, configHash, diff });
   } catch (error) {
     if (error instanceof LeaseLostError) {
       // Stale worker — never finalize with a dead lease; cron re-claims.
@@ -554,7 +654,8 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
     result: ReviewResult,
     marker: string,
     jobStartedAt: number,
-    publishRef?: Record<string, unknown>
+    publishRef?: Record<string, unknown>,
+    identityForReport?: { revisionFingerprint: string; configHash: string; diff: string }
   ): Promise<ReviewJobOutcome> {
     const authorFromPayload = (spec.jobPayload?.authorDisplayName as string) || "unknown";
     try {
@@ -563,8 +664,8 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         provider: spec.provider,
         repositoryId: spec.repositoryId,
         prNumber: spec.prNumber,
-        revision: revisionFingerprint,
-        configHash,
+        revision: identityForReport?.revisionFingerprint ?? "unknown",
+        configHash: identityForReport?.configHash ?? "unknown",
         eventType: spec.eventType,
         verdict: result.verdict,
         durationMs: jobStartedAt ? Date.now() - jobStartedAt : 0,
@@ -573,7 +674,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
           displayName: authorFromPayload,
           isBot: /\[bot\]$|bot$/i.test(authorFromPayload),
         },
-        ...diffStats(diff),
+        ...(identityForReport ? diffStats(identityForReport.diff) : { changedFiles: 0, changedLines: 0 }),
         prState: (spec.jobPayload?.prState as string) || "open",
         mergedAt: null,
         findings: telemetryFindings(result.allFindings),

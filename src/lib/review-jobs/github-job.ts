@@ -5,8 +5,8 @@
  */
 import type { Octokit } from "@octokit/rest";
 import { makeOctokit, fetchPrDiff, renderComment, postSummary, cleanupOldBotComments, postReview } from "../providers/github.ts";
-import { executeReview } from "../reviewer-core/ai-review";
-import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner";
+import { executeReview } from "../reviewer-core/ai-review.ts";
+import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner.ts";
 
 const MARKER_HTML = (marker: string) => `<!-- ${marker} -->`;
 

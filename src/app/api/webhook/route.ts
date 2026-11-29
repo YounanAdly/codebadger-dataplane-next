@@ -23,7 +23,8 @@ import {
 } from "@/lib/providers/github";
 import { executeReview } from "@/lib/reviewer-core/ai-review";
 
-export const maxDuration = 800;
+// Temporary Hobby cap (300s max on Hobby); restore 800 on Pro/dedicated.
+export const maxDuration = 300;
 
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
 

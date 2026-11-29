@@ -16,7 +16,8 @@ import { runReviewJob } from "@/lib/review-jobs/runner";
 import { createAzureAdapter, setPrStatus } from "@/lib/review-jobs/azure-job";
 import type { ReviewJobSpec } from "@/lib/review-jobs/runner";
 
-export const maxDuration = 800;
+// Temporary Hobby cap (300s max on Hobby); restore 800 on Pro/dedicated.
+export const maxDuration = 300;
 
 const AZURE_WEBHOOK_USER = process.env.AZURE_WEBHOOK_USER || "";
 const AZURE_WEBHOOK_PASS = process.env.AZURE_WEBHOOK_PASS || "";

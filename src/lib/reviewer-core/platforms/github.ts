@@ -1,8 +1,8 @@
 // GitHub Actions platform adapter.
 
 import { readFile } from 'node:fs/promises';
-import { SUMMARY_MARKER, FINGERPRINT_REGEX, isSummaryComment } from '@/lib/branding';
-import { getGithubToken, isControlPlaneReportingEnabled } from '@/lib/control-plane';
+import { SUMMARY_MARKER, FINGERPRINT_REGEX, isSummaryComment } from '../../branding.ts';
+import { getGithubToken, isControlPlaneReportingEnabled } from '../../control-plane.ts';
 
 const API = 'https://api.github.com';
 

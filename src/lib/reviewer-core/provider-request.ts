@@ -5,11 +5,28 @@ interface RetryOptions {
   traceId?: string;
   reviewFingerprint?: string;
   timeoutMs?: number;
-  /** Override the provider default retry count (planning uses fewer). */
+  /** Override the provider default retry count. V5.2: AI retries are
+   *  DISABLED — callers pass maxRetries: 0; the hook is kept for the
+   *  durable attempt lifecycle (started/finished/retry/exhausted). */
   maxRetries?: number;
   /** Cap the cumulative wait across retries (planning uses ~15s so the
    *  deterministic fallback triggers fast instead of burning the budget). */
   waitBudgetMs?: number;
+  /**
+   * Durable AI-attempt lifecycle hook (V5.2 §4) — AWAITED so
+   * `started` is durably persisted BEFORE the request is sent, and the
+   * outcome (HTTP status / duration) is persisted immediately after.
+   * kind: started → finished (2xx or HTTP failure) → retry_scheduled |
+   * exhausted (final, non-retryable outcome).
+   */
+  onAttempt?: (info: {
+    kind: "started" | "finished" | "retry_scheduled" | "exhausted";
+    httpAttempt: number;
+    status?: number;
+    durationMs?: number;
+    delayMs?: number;
+    errorClass?: string;
+  }) => void | Promise<void>;
 }
 
 type DebugLevel = "info" | "warn" | "error";
@@ -108,6 +125,8 @@ export async function fetchWithRetries(
     });
 
     let res: Response;
+    // V5.2 §4: persist the attempt start BEFORE sending the request.
+    await options.onAttempt?.({ kind: "started", httpAttempt: attemptNumber });
     try {
       res = await doFetch();
     } catch (error) {
@@ -122,6 +141,15 @@ export async function fetchWithRetries(
         durationMs: Date.now() - attemptStartedAt,
         errorName: error instanceof Error ? error.name : "UnknownError",
         error: safeErrorMessage(error),
+      });
+      // Durable outcome for transport failures (network/timeout/abort).
+      const aborted = error instanceof Error && error.name === "AbortError";
+      const timedOut = error instanceof Error && /timeout/i.test(error.message);
+      await options.onAttempt?.({
+        kind: "finished",
+        httpAttempt: attemptNumber,
+        durationMs: Date.now() - attemptStartedAt,
+        errorClass: aborted ? "abort" : timedOut ? "timeout" : "network",
       });
       throw error;
     }
@@ -138,7 +166,18 @@ export async function fetchWithRetries(
       ok: res.ok,
       durationMs: Date.now() - attemptStartedAt,
     });
-    if (res.ok) return res;
+    if (res.ok) {
+      // Durable outcome for the successful HTTP attempt (tokens/finishReason
+      // are attached by the caller's higher-level outcome event).
+      await options.onAttempt?.({
+        kind: "finished",
+        httpAttempt: attemptNumber,
+        status: res.status,
+        durationMs: Date.now() - attemptStartedAt,
+        errorClass: undefined,
+      });
+      return res;
+    }
 
     lastStatus = res.status;
     lastError = await res.text().catch(() => "");
@@ -153,6 +192,21 @@ export async function fetchWithRetries(
     // Never retry sooner than Google asks; leave time for the review to finish.
     if (delayMs > 60_000 || waitedMs + delayMs > waitBudgetMs) break;
     console.warn(`[${provider}]${options.phase ? ` ${options.phase}` : ""} ${lastStatus} — retrying in ${delayMs}ms (retry ${attempt + 1}/${maxRetries})`);
+    // Durable failed attempt + retry decision (V5.2 §4).
+    await options.onAttempt?.({
+      kind: "finished",
+      httpAttempt: attemptNumber,
+      status: lastStatus,
+      durationMs: Date.now() - attemptStartedAt,
+      errorClass: `http_${lastStatus}`,
+    });
+    await options.onAttempt?.({
+      kind: "retry_scheduled",
+      httpAttempt: attemptNumber,
+      status: lastStatus,
+      delayMs,
+      errorClass: `http_${lastStatus}`,
+    });
     debugLog("warn", {
       event: "provider_retry_scheduled",
       phase: options.phase ?? null,
@@ -181,6 +235,15 @@ export async function fetchWithRetries(
     status: lastStatus || null,
     retryDelayMs: requestedDelayMs || null,
     quotaDetail: quota?.detail ?? null,
+  });
+
+  // Durable final outcome for the last HTTP attempt (V5.2 §4): exhausted —
+  // the caller records the failure and STOPS (no automatic AI retries).
+  await options.onAttempt?.({
+    kind: "exhausted",
+    httpAttempt: attempts,
+    status: lastStatus || undefined,
+    errorClass: lastStatus === 429 ? "rate_limit_429" : lastStatus ? `http_${lastStatus}` : "unknown",
   });
 
   if (lastStatus === 429) {

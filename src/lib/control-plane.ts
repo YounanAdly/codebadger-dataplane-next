@@ -468,6 +468,8 @@ export interface ReviewJobClaim {
   runId?: string;
   reason?: string;
   duplicate?: boolean;
+  /** V5.2: claimed a stale-running row — the previous worker died (hard kill). */
+  recovered?: boolean;
   resumed?: boolean;
   leaseToken?: string;
   leaseEpoch?: number;
@@ -530,7 +532,6 @@ export async function claimReviewJob(payload: {
   leaseToken?: string | null;
   providerVerified: boolean;
   traceId?: string | null;
-  canonical?: CanonicalIdentityPayload;
 }): Promise<ReviewJobClaim> {
   const url = cpUrl("/api/ingest/review-jobs/claim");
   if (!url) throw new Error("control plane not configured");
@@ -545,6 +546,67 @@ export async function claimReviewJob(payload: {
     throw Object.assign(new Error(`review-jobs/claim failed: ${res.status}`), { status: res.status });
   }
   return data as ReviewJobClaim;
+}
+
+/** Canonical identity binding under the SAME provisional lease (V5.2 §6). */
+export async function bindReviewJob(payload: {
+  runId: string;
+  leaseToken: string;
+  leaseEpoch: number;
+  traceId?: string | null;
+  canonical: CanonicalIdentityPayload;
+}): Promise<{ bound: boolean; reason?: string; duplicate?: boolean; switched?: boolean; runId?: string; leaseToken?: string; leaseEpoch?: number }> {
+  const url = cpUrl("/api/ingest/review-jobs/bind");
+  if (!url) throw new Error("control plane not configured");
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  const data = await res.json().catch(() => ({ bound: false, reason: "invalid_response" }));
+  if (!res.ok && res.status !== 409) {
+    throw Object.assign(new Error(`review-jobs/bind failed: ${res.status}`), { status: res.status });
+  }
+  return data as { bound: boolean; reason?: string; duplicate?: boolean; switched?: boolean; runId?: string; leaseToken?: string; leaseEpoch?: number };
+}
+
+/**
+ * CRITICAL event append (V5.2 §2A) — awaited, bounded retry, THROWS on final
+ * failure so the caller stops advancing instead of faking progress. Fenced.
+ * Optional/diagnostic events keep using the best-effort sink.
+ */
+export async function appendCriticalReviewEvent(lease: ReviewLeaseRef, event: Record<string, unknown>, idempotencyKey: string): Promise<void> {
+  const url = cpUrl("/api/ingest/review-events");
+  if (!url) return; // no control plane configured — non-job runs
+  let lastError: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: cpHeaders(),
+        body: JSON.stringify({
+          runId: lease.runId,
+          leaseToken: lease.leaseToken,
+          leaseEpoch: lease.leaseEpoch,
+          events: [{ ...event, idempotencyKey }],
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) return;
+      if (res.status === 409) {
+        throw Object.assign(new Error("critical_event_stale_lease"), { stale: true });
+      }
+      lastError = new Error(`review-events critical append failed: ${res.status}`);
+    } catch (error) {
+      if ((error as any)?.stale) throw error;
+      lastError = error;
+    }
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+  }
+  throw Object.assign(new Error(`critical_event_persistence_lost: ${lastError instanceof Error ? lastError.message : lastError}`), {
+    phase: (event as any).phase ?? "unknown",
+  });
 }
 
 export async function claimNextReviewJob(): Promise<ReviewJobClaim> {
@@ -688,7 +750,12 @@ export async function saveReviewCheckpoints(payload: {
   revisionFingerprint: string;
   configHash: string;
   checkpoints: CheckpointWrite[];
-  /** Record JSON contract rejections against the per-(batch, phase) ledger. */
+  /** Critical events committed in the SAME transaction as the checkpoints
+   *  (e.g. batch_completed) — atomic by construction (V5.2 §5). */
+  events?: Array<Record<string, unknown>>;
+  /** Per-(batch, phase) AI attempt outcome ledger updates (V5.2 §4). */
+  attemptLedger?: Array<{ batchIndex: number; phase: "review" | "integration"; outcome: "unknown" | "completed" | "failed" | "rejected" | "confirmed"; errorClass?: string }>;
+  /** Record JSON contract rejections against the per-(batch,phase) ledger. */
   jsonRejections?: Array<{ batchIndex: number; phase: "review" | "integration"; errorClass?: string }>;
   plan?: { groups: unknown; batchFileIds: unknown; source: string; provider?: string | null; model?: string | null } | null;
 }): Promise<{ ok: boolean; stale?: boolean }> {
@@ -712,6 +779,7 @@ export async function loadReviewCheckpoints(query: {
 }): Promise<{
   batches: Array<{ checkpointType: "batch" | "integration"; batchIndex: number; batchCount: number; payload: Record<string, unknown>; provider?: string | null; model?: string | null; usage?: Record<string, unknown> | null }>;
   jsonAttempts?: Array<{ batchIndex: number; phase: string; attempts: number }>;
+  aiAttempts?: Array<{ batchIndex: number; phase: string; lastOutcome: string | null }>;
   plan: { groups: unknown; batchFileIds: unknown; source: string } | null;
 } | null> {
   const url = cpUrl("/api/ingest/review-checkpoints");

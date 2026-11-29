@@ -2,6 +2,23 @@
 
 كيفية تشخيص واستعادة مراجعات Codrevia بعد أي انقطاع. البنية: الـwebhook يسجّل مهمة دائمة قبل الـack، والتنفيذ يعمل في الخلفية (`after()` + lease/fencing)، والـcron كل دقيقة يستكمل ما توقف، وكل دفعة تُحفظ لحظة نجاحها (checkpoint/resume).
 
+## ⚠️ وضع Vercel Hobby المؤقت (حتى تجهيز السيرفر المخصص)
+
+بما أن Hobby لا يدعم cron كل دقيقة ويقصر Function duration على **300 ثانية**، التشغيل الحالي يعتمد على **جدول خارجي (cron-job.org)** يستدعي نقطتين مصادقتين — الـscheduler ينتظر **HTTP acknowledgment فقط**؛ `after()` (waitUntil) يكمل المراجعة داخل نفس الـFunction invocation بمعزل تام عن اتصال الـscheduler، بحد أقصى عمر الـFunction (300s).
+
+| الهدف | Method | URL | التكرار | Header |
+|---|---|---|---|---|
+| Data Plane Worker | GET | `https://<dataplane-domain>/api/review-worker` | كل دقيقة | `Authorization: Bearer <DATAPLANE_CRON_SECRET>` |
+| Control Plane Cleanup | GET | `https://<cp-domain>/api/maintenance/review-cleanup` | كل ساعة | `Authorization: Bearer <CONTROL_PLANE_CRON_SECRET>` |
+
+- الاستجابة المتوقعة: `200 {ok, claimed, runId}` خلال 1–2 ثانية (الـworker يدّعي مهمة واحدة ويسلّمها لـ`after()` — لا ينتظر المراجعة).
+- أوقف "Retry on fail" في cron-job.org (التكرار آمن أصلًا: claim ذري + lease/fencing، لكنه ضجيج).
+- **إعدادات Hobby المفعلة بالكود**: `maxDuration = 300` على `review-worker` و`webhook` و`azure-webhook` + ميزانية زمنية افتراضية `240000` (تقاطع ناعم قبل القتل الصلب بهامش ~60 ثانية).
+- **إعدادات Hobby عبر env**: `REVIEW_TIME_BUDGET_MS=240000` · `REVIEW_LEASE_TTL_MS=300000` · `REVIEW_LEASE_RENEW_INTERVAL_MS=45000` · `CRON_SECRET` (قيمة مختلفة لكل ريبو).
+- `vercel.json` في الريبوين أصبحا `{}` مؤقتًا — **عند الانتقال للسيرفر المخصص (أو Pro)**: أعد سطرَي crons (dataplane: `/api/review-worker` كل دقيقة · CP: `/api/maintenance/review-cleanup` كل ساعة)، وارفع `maxDuration` إلى 800 في المسارات الثلاثة، وضع `REVIEW_TIME_BUDGET_MS=740000`.
+
+
+
 ## الحالات على صفحة الـRun (الـDashboard)
 
 | الحالة | المعنى | الإجراء |
@@ -33,8 +50,8 @@
 ## Rollback
 
 - `REVIEW_EXECUTION_MODE=inline` → تنفيذ متزامن داخل الـwebhook (نفس الـlease/fencing والـcheckpoints).
-- `WORKER_DISABLED=1` → تعطيل worker الـcron.
-- `maxDuration = 800` على مسارات الـwebhook والـworker.
+- `WORKER_DISABLED=1` → تعطيل worker الـcron (الخارجي أو Vercel).
+- على Hobby: `maxDuration = 300` مفعّل في المسارات الثلاثة — ارفعه لـ800 على Pro/dedicated.
 
 ## متغيرات بيئة الداتا بليم ذات الصلة
 

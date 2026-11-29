@@ -1,6 +1,6 @@
 // GitHub Models / Copilot inference endpoint.
 
-import { getGithubToken } from '@/lib/control-plane';
+import { getGithubToken } from '../../control-plane.ts';
 
 export class GitHubModelsProvider {
   name: string;

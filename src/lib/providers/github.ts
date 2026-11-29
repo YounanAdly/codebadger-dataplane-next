@@ -12,9 +12,9 @@ import {
   hasBotFooter,
   isSummaryComment,
   isValidSuggestion,
-} from "@/lib/branding";
-import { getGithubToken } from "@/lib/control-plane";
-import { fingerprintOf } from "@/lib/reviewer-core/review-runner";
+} from "../branding.ts";
+import { getGithubToken } from "../control-plane.ts";
+import { fingerprintOf } from "../reviewer-core/review-runner.ts";
 
 export async function makeOctokit(): Promise<Octokit> {
   const token = await getGithubToken();

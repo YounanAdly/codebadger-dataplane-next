@@ -4,7 +4,7 @@
  * Each platform defines severity guides, categories, and rules.
  */
 
-import type { Platform } from "./platform-detector";
+import type { Platform } from "./platform-detector.ts";
 
 interface PlatformPrompt {
   name: string;
