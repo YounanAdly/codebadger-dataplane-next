@@ -203,15 +203,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Job registration unavailable — redeliver", detail: message.slice(0, 300) }, { status: 503 });
   }
 
-  // Ack fast; the review runs in the background under lease/fencing.
-  after(() => {
-    void runReviewJob({ spec, adapter: createAzureAdapter(spec), runId })
-      .then((outcome) => {
-        console.info(`[azure-webhook] job finished: ${outcome.status}${outcome.reason ? ` (${outcome.reason})` : ""}`);
-      })
-      .catch((error) => {
-        console.error(`[azure-webhook] unhandled review error:`, error instanceof Error ? error.message : error);
-      });
+  // Ack fast; return the review Promise so Next/Vercel waitUntil tracks it.
+  after(async () => {
+    try {
+      const outcome = await runReviewJob({ spec, adapter: createAzureAdapter(spec), runId });
+      console.info(`[azure-webhook] job settled runId=${runId} provider=${spec.provider} pr=${prId} status=${outcome.status}${outcome.reason ? ` reason=${outcome.reason}` : ""}`);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      console.error(`[azure-webhook] review escaped runId=${runId} provider=${spec.provider} pr=${prId} phase=runner outcome=unknown errorName=${errorName}`);
+    }
   });
   return NextResponse.json({ ok: true, queued: true, runId, prId });
 }

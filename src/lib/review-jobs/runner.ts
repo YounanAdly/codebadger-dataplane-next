@@ -56,6 +56,11 @@ function numEnv(name: string, fallback: number): number {
   return Number.isFinite(v) && v > 0 ? v : fallback;
 }
 
+function isTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === "TimeoutError" || /aborted due to timeout|timed out/i.test(error.message);
+}
+
 export interface ReviewJobSpec {
   provider: ReviewJobProvider;
   repositoryId: string;
@@ -116,12 +121,21 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
   let claimRecovered = false;
   const effectiveRunId = ctx.initialLease?.runId ?? ctx.runId ?? null;
   if (effectiveRunId) {
-    const claim = await claimReviewJob({
-      runId: effectiveRunId,
-      leaseToken: ctx.initialLease?.leaseToken ?? null,
-      providerVerified: false,
-      traceId: spec.traceId ?? null,
-    });
+    const claimStartedAt = Date.now();
+    let claim;
+    try {
+      claim = await claimReviewJob({
+        runId: effectiveRunId,
+        leaseToken: ctx.initialLease?.leaseToken ?? null,
+        providerVerified: false,
+        traceId: spec.traceId ?? null,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      const timeoutCause = isTimeoutError(error) ? "control_plane_claim_timeout" : "none";
+      console.error(`[review-job] runId=${effectiveRunId} reviewProvider=${spec.provider} phase=claim batch=none aiProvider=not_started model=not_started requestDurationMs=${Date.now() - claimStartedAt} timeoutCause=${timeoutCause} aiOutcome=unknown errorName=${errorName}`);
+      throw error;
+    }
     if (!claim.claimed || !claim.leaseToken || !claim.runId) {
       if (claim.reason === "already_running") return { status: "skipped", reason: "already_running" };
       if (claim.reason === "capacity") return { status: "interrupted", reason: "capacity" };
@@ -291,24 +305,59 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         await appendCriticalReviewEvent(lease, event as Record<string, unknown>, `${lease.runId}:${key}`);
       },
       attemptOutcome: (batchIndex, phase) => (attemptOutcome.get(`${phase}:${batchIndex}`) as any) ?? "none",
-      onJsonRejected: (batchIndex, phase) => {
-        jsonAttempts.set(`${phase}:${batchIndex}`, (jsonAttempts.get(`${phase}:${batchIndex}`) ?? 0) + 1);
-        attemptOutcome.set(`${phase}:${batchIndex}`, "rejected");
-        if (lease) {
-          void saveReviewCheckpoints({
+      recordAiAttemptOutcome: async (batchIndex, phase, outcome, errorClass) => {
+        if (!lease) return;
+        let saved: { ok: boolean; stale?: boolean };
+        try {
+          saved = await saveReviewCheckpoints({
             runId: lease.runId,
             leaseToken: lease.leaseToken,
             leaseEpoch: lease.leaseEpoch,
             revisionFingerprint,
             configHash,
             checkpoints: [],
-            jsonRejections: [{ batchIndex, phase, errorClass: "json_rejected" }],
-          }).then((saved) => {
-            if (saved.stale) {
-              leaseOwned = false;
-              leaseAbort.abort(new LeaseLostError("rejection_ledger_rejected"));
-            }
-          }).catch(() => null);
+            attemptLedger: [{ batchIndex, phase, outcome, errorClass }],
+          });
+        } catch {
+          throw new InterruptedError("AI attempt outcome persistence failed", phase, batchIndex);
+        }
+        if (saved.stale) {
+          leaseOwned = false;
+          leaseAbort.abort(new LeaseLostError("ai_attempt_outcome_rejected"));
+          throw new InterruptedError("AI attempt outcome persistence rejected", phase, batchIndex);
+        }
+        if (!saved.ok) {
+          throw new InterruptedError("AI attempt outcome persistence failed", phase, batchIndex);
+        }
+        attemptOutcome.set(`${phase}:${batchIndex}`, outcome);
+      },
+      onJsonRejected: async (batchIndex, phase, errorClass) => {
+        jsonAttempts.set(`${phase}:${batchIndex}`, (jsonAttempts.get(`${phase}:${batchIndex}`) ?? 0) + 1);
+        attemptOutcome.set(`${phase}:${batchIndex}`, "rejected");
+        if (lease) {
+          let saved: { ok: boolean; stale?: boolean };
+          try {
+            saved = await saveReviewCheckpoints({
+              runId: lease.runId,
+              leaseToken: lease.leaseToken,
+              leaseEpoch: lease.leaseEpoch,
+              revisionFingerprint,
+              configHash,
+              checkpoints: [],
+              attemptLedger: [{ batchIndex, phase, outcome: "rejected", errorClass }],
+              jsonRejections: [{ batchIndex, phase, errorClass }],
+            });
+          } catch {
+            throw new InterruptedError("JSON rejection persistence failed", phase, batchIndex);
+          }
+          if (saved.stale) {
+            leaseOwned = false;
+            leaseAbort.abort(new LeaseLostError("rejection_ledger_rejected"));
+            throw new InterruptedError("JSON rejection persistence rejected", phase, batchIndex);
+          }
+          if (!saved.ok) {
+            throw new InterruptedError("JSON rejection persistence failed", phase, batchIndex);
+          }
         }
       },
       jsonAttempts: (batchIndex, phase) => jsonAttempts.get(`${phase}:${batchIndex}`) ?? 0,
@@ -383,6 +432,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
             batchCount: batch.batchCount,
             payload: batch.payload,
             provider: batch.provider ?? spec.provider,
+            model: batch.model ?? null,
           }],
           events: [{
             event: batch.checkpointType === "integration" ? "integration_completed" : "batch_completed",
@@ -394,6 +444,17 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
             provider: batch.provider ?? spec.provider,
             findings: Array.isArray(batch.payload.findings) ? batch.payload.findings.length : null,
             idempotencyKey: `${batch.checkpointType}:${batch.batchIndex}:completed`,
+          }, {
+            event: "ai_attempt_completed",
+            stage: "ai_attempt",
+            state: "completed",
+            phase: batch.checkpointType === "integration" ? "integration" : "review",
+            batchIndex: batch.checkpointType === "integration" ? 0 : batch.batchIndex,
+            batchCount: batch.batchCount,
+            provider: batch.provider ?? spec.provider,
+            model: batch.model ?? null,
+            attempt: 1,
+            idempotencyKey: `ai:${batch.checkpointType === "integration" ? "integration" : "review"}:${batch.checkpointType === "integration" ? 0 : batch.batchIndex}:1:outcome`,
           }],
           attemptLedger: [{
             batchIndex: batch.checkpointType === "integration" ? 0 : batch.batchIndex,

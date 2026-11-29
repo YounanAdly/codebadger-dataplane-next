@@ -369,6 +369,64 @@ test("invalid JSON stops the run with NO corrective call (V5.2 §2)", async () =
   cp.close();
 });
 
+test("provider timeout is durable unknown and Resume still requires confirmation", async () => {
+  const cp = createFakeControlPlane();
+  process.env.PLATFORM_URL = await cp.listen();
+  const previousTimeout = process.env.GEMINI_REQUEST_TIMEOUT_MS;
+  process.env.GEMINI_REQUEST_TIMEOUT_MS = "1000";
+  let providerCalls = 0;
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = typeof input === "string" ? input : input?.url ?? "";
+    if (url.includes("generativelanguage.googleapis.com")) {
+      providerCalls++;
+      const signal = init?.signal as AbortSignal;
+      return new Promise<Response>((_resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        if (signal.aborted) abort();
+        else signal.addEventListener("abort", abort, { once: true });
+      });
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const { spec, runId } = await seedJob();
+    const first = await runReviewJob({ spec, adapter: stubAdapter(spec, smallDiff()), runId });
+    assert.equal(first.status, "failed");
+    assert.equal(providerCalls, 1, "the timed-out provider request is not automatically retried");
+    assert.equal(cp.ledger.get("review:1")?.lastOutcome, "unknown");
+    assert.ok(!cp.checkpoints.has("batch:1"), "a timed-out response is not checkpointed");
+    assert.ok(cp.events.some((event) =>
+      event.event === "ai_attempt_unknown" && event.phase === "review" &&
+      event.batchIndex === 1 && event.provider === "gemini" &&
+      event.detail === "provider_request_timeout"
+    ));
+
+    // A Resume without confirmation cannot resend a request with an uncertain
+    // provider outcome.
+    cp.runs.get(runId)!.status = "queued";
+    installFetchInterceptor();
+    geminiResponses = [reviewJson()];
+    const unconfirmed = await runReviewJob({ spec, adapter: stubAdapter(spec, smallDiff()), runId });
+    assert.equal(unconfirmed.status, "interrupted");
+    assert.equal(providerCalls, 1);
+    assert.equal(geminiCalls.length, 0);
+
+    // Explicit confirmation authorizes the replacement attempt and checkpoint.
+    cp.ledger.set("review:1", { attempts: 1, lastOutcome: "confirmed" });
+    cp.runs.get(runId)!.status = "queued";
+    const resumed = await runReviewJob({ spec, adapter: stubAdapter(spec, smallDiff()), runId });
+    assert.equal(resumed.status, "success");
+    assert.equal(geminiCalls.length, 1);
+    assert.equal(cp.ledger.get("review:1")?.lastOutcome, "completed");
+  } finally {
+    globalThis.fetch = realFetch;
+    if (previousTimeout === undefined) delete process.env.GEMINI_REQUEST_TIMEOUT_MS;
+    else process.env.GEMINI_REQUEST_TIMEOUT_MS = previousTimeout;
+    cp.close();
+  }
+});
+
 test("forced interruption → resume starts at the FAILED/UNSAVED batch, zero re-burn (V5.2 §3)", async () => {
   const cp = createFakeControlPlane();
   process.env.PLATFORM_URL = await cp.listen();

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fetchWithRetries } from "../src/lib/reviewer-core/provider-request.ts";
+import { classifyAbortCause, fetchWithRetries } from "../src/lib/reviewer-core/provider-request.ts";
 
 function quotaResponse(quotaId: string, quotaValue?: string, retryDelay = "55s") {
   return Response.json({ error: { code: 429, message: "Quota exceeded", details: [
@@ -21,7 +21,7 @@ test("daily exhaustion stops after one request even when Google includes a short
     assert.equal(error.status, 429);
     assert.match(error.message, /gemini-3\.8-flash.*daily quota exhausted.*1 request attempt/);
     assert.match(error.message, /midnight Pacific Time/);
-    assert.match(error.message, /GenerateRequestsPerDay.*limit=20/);
+    assert.doesNotMatch(error.message, /GenerateRequestsPerDay|limit=20|Quota exceeded/);
     return true;
   });
   assert.equal(calls, 1);
@@ -86,7 +86,11 @@ test("unstructured throttling stays bounded and reports its actual request count
   let calls = 0;
   await assert.rejects(fetchWithRetries("gemini", async () => {
     calls++; return new Response("Too many requests", { status: 429 });
-  }, { wait: async () => {} }), /rate limit exceeded.*6 request attempts.*Too many requests/);
+  }, { wait: async () => {} }), (error: Error) => {
+    assert.match(error.message, /rate limit exceeded.*6 request attempts/);
+    assert.doesNotMatch(error.message, /Too many requests/);
+    return true;
+  });
   assert.equal(calls, 6);
 });
 
@@ -103,4 +107,27 @@ test("authentication is not retried while temporary non-Gemini service failures 
   { wait: async () => {} });
   assert.equal(await response.text(), "review");
   assert.equal(calls, 2);
+});
+
+test("abort diagnostics identify the signal that caused the request to stop", () => {
+  const providerTimeout = new AbortController();
+  providerTimeout.abort(new DOMException("deadline elapsed", "TimeoutError"));
+  assert.equal(classifyAbortCause(providerTimeout.signal.reason, providerTimeout.signal), "provider_request_timeout");
+
+  const leaseLost = new AbortController();
+  const reason = new Error("lease expired");
+  reason.name = "LeaseLostError";
+  leaseLost.abort(reason);
+  assert.equal(classifyAbortCause(reason, leaseLost.signal), "lease_lost");
+});
+
+test("HTTP errors are summarized without persisting provider response content", async () => {
+  await assert.rejects(fetchWithRetries("gemini", async () =>
+    new Response("provider response with private details", { status: 403 }),
+  { maxRetries: 0 }), (error: Error & { status?: number }) => {
+    assert.equal(error.status, 403);
+    assert.match(error.message, /HTTP 403/);
+    assert.doesNotMatch(error.message, /private details/);
+    return true;
+  });
 });

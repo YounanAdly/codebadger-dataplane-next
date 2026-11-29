@@ -15,7 +15,7 @@ import { buildReviewPrompt } from "./prompt-builder.ts";
 import { normalizeFindings } from "./findings.ts";
 import type { ProjectRuleFile } from "./project-rules.ts";
 import { DEFAULT_GEMINI_MODEL } from "./gemini-model.ts";
-import { fetchWithRetries } from "./provider-request.ts";
+import { classifyAbortCause, fetchWithRetries } from "./provider-request.ts";
 import { MAX_REVIEW_BATCH_DIFF_CHARS, MAX_REVIEW_TOTAL_DIFF_CHARS } from "./review-limits.ts";
 import {
   assertReviewBatchCoverage,
@@ -111,9 +111,17 @@ function aiDebugLog(fields: Record<string, unknown>): void {
   console.info(JSON.stringify({ source: "ai-review", ...fields }));
 }
 
-function safeAiErrorSummary(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]").slice(0, 800);
+function safeAiErrorSummary(error: unknown, signal?: AbortSignal): string {
+  if (error && typeof error === "object" && "timeoutCause" in error && typeof error.timeoutCause === "string") {
+    return error.timeoutCause;
+  }
+  if (error instanceof Error && "status" in error && typeof error.status === "number") {
+    return `http_${error.status}`;
+  }
+  if (error instanceof SyntaxError) return "provider_response_invalid_json";
+  if (error instanceof Error && /truncated at the output token limit/i.test(error.message)) return "max_tokens";
+  if (error instanceof Error && error.message === "empty response") return "empty_response";
+  return classifyAbortCause(error, signal);
 }
 
 function parseReviewGroupingResponse(text: string, fileCount: number): ReviewFileGroup[] {
@@ -221,6 +229,60 @@ function providerChain(): string[] {
   );
 }
 
+async function persistAttemptOutcome(
+  p: AiPrompt,
+  hooks: ReviewRunHooks | undefined,
+  outcome: "unknown" | "failed",
+  errorClass?: string,
+): Promise<void> {
+  if ((p.phase === "review" || p.phase === "integration") && p.batchIndex !== undefined) {
+    await hooks?.recordAiAttemptOutcome?.(p.batchIndex, p.phase, outcome, errorClass);
+  }
+}
+
+function attemptOutcomeHook(
+  name: string,
+  model: string,
+  p: AiPrompt,
+  hooks?: ReviewRunHooks,
+): NonNullable<NonNullable<Parameters<typeof fetchWithRetries>[2]>["onAttempt"]> {
+  return async (info) => {
+    if (info.kind === "started") {
+      await persistAttemptOutcome(p, hooks, "unknown");
+    } else if (info.kind === "exhausted") {
+      await persistAttemptOutcome(p, hooks, "failed", info.errorClass ?? `http_${info.status ?? "unknown"}`);
+    }
+    if (hooks?.criticalEvent && p.phase !== "planning") {
+      const state = info.kind === "exhausted"
+        ? "failed"
+        : info.kind === "retry_scheduled"
+          ? "retry_scheduled"
+          : info.kind === "finished" && info.errorClass && !info.status
+            ? "unknown"
+            : info.kind;
+      const attemptId = eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1);
+      await hooks.criticalEvent(
+        {
+          event: `ai_attempt_${state}`,
+          stage: "ai_attempt",
+          state,
+          attemptId,
+          phase: p.phase ?? "review",
+          batchIndex: p.batchIndex ?? null,
+          batchCount: p.batchCount ?? null,
+          provider: name,
+          model,
+          attempt: info.httpAttempt,
+          httpStatus: info.status ?? null,
+          durationMs: info.durationMs ?? null,
+          detail: info.errorClass ?? null,
+        },
+        eventKey(attemptId, `http${info.httpAttempt}:${info.kind}`),
+      );
+    }
+  };
+}
+
 async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): Promise<string> {
   switch (name) {
     case "gemini": {
@@ -233,21 +295,7 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
         const signal = p.externalAbort
           ? AbortSignal.any([AbortSignal.timeout(timeoutMs), p.externalAbort])
           : AbortSignal.timeout(timeoutMs);
-        // Durable AI-attempt lifecycle (V5.2 §4): started → HTTP outcome
-        // events, persisted through the runner's critical channel.
-        const attemptId = eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1);
-        const emitAttempt = async (state: string, extra: Record<string, unknown>, keySuffix: string) => {
-          if (!hooks?.criticalEvent) return;
-          await hooks.criticalEvent(
-            {
-              event: `ai_attempt_${state}`, stage: "ai_attempt", state, attemptId,
-              phase: p.phase ?? "review", batchIndex: p.batchIndex ?? null, batchCount: p.batchCount ?? null,
-              provider: name, model, attempt: p.attemptNumber ?? 1, ...extra,
-            },
-            eventKey(attemptId, keySuffix)
-          );
-        };
-        await emitAttempt("started", {}, "started");
+        const onAttempt = attemptOutcomeHook(name, model, p, hooks);
         const res = await fetchWithRetries(name, () =>
           fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${process.env.GEMINI_API_KEY}`,
@@ -268,20 +316,13 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
             traceId: p.trace?.traceId,
             reviewFingerprint: p.trace?.reviewFingerprint,
             timeoutMs,
+            batchIndex: p.batchIndex,
+            batchCount: p.batchCount,
+            signal,
             // V5.2 §2: automatic AI retries are DISABLED — a failed HTTP
             // attempt is durably recorded and stops the run.
             maxRetries: 0,
-            onAttempt: async (info) => {
-              await emitAttempt(
-                info.kind === "started" ? "started" : info.kind === "retry_scheduled" ? "retry_scheduled" : info.kind === "exhausted" ? "failed" : "finished",
-                {
-                  httpStatus: info.status ?? null,
-                  durationMs: info.durationMs ?? null,
-                  detail: info.kind === "retry_scheduled" ? `retry scheduled in ${info.delayMs}ms` : info.errorClass ?? null,
-                },
-                `http${info.httpAttempt}:${info.kind}`
-              );
-            },
+            onAttempt,
           }
         );
         const data = await res.json();
@@ -297,22 +338,20 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
         );
         // Durable outcome with tokens/finishReason (V5.2 §4).
         if (candidate?.finishReason === "MAX_TOKENS") {
-          await emitAttempt("failed", {
+          await persistAttemptOutcome(p, hooks, "failed", "max_tokens");
+          await hooks?.criticalEvent?.({
+            event: "ai_attempt_failed", stage: "ai_attempt", state: "failed",
+            attemptId: eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1),
+            phase: p.phase ?? "review", batchIndex: p.batchIndex ?? null, batchCount: p.batchCount ?? null,
+            provider: name, model, attempt: p.attemptNumber ?? 1,
             finishReason: "MAX_TOKENS",
             promptTokens: usage.promptTokenCount ?? null,
             outputTokens: usage.candidatesTokenCount ?? null,
             thoughtsTokens: usage.thoughtsTokenCount ?? null,
             totalTokens: usage.totalTokenCount ?? null,
-          }, "outcome");
+          }, eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1, "outcome"));
           throw new Error("Gemini response was truncated at the output token limit");
         }
-        await emitAttempt("completed", {
-          finishReason: candidate?.finishReason || "unknown",
-          promptTokens: usage.promptTokenCount ?? null,
-          outputTokens: usage.candidatesTokenCount ?? null,
-          thoughtsTokens: usage.thoughtsTokenCount ?? null,
-          totalTokens: usage.totalTokenCount ?? null,
-        }, "outcome");
         aiDebugLog({
           event: "provider_usage",
           phase: p.phase || "review",
@@ -322,7 +361,6 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
           batchCount: p.batchCount ?? null,
           provider: name,
           model: data.modelVersion || model,
-          responseId: data.responseId || null,
           promptTokenCount: usage.promptTokenCount ?? null,
           candidatesTokenCount: usage.candidatesTokenCount ?? null,
           thoughtsTokenCount: usage.thoughtsTokenCount ?? null,
@@ -335,6 +373,7 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
       }
     }
     case "openai": {
+      const model = PROVIDER_MODELS.openai;
       const res = await fetchWithRetries(name, () =>
         fetch("https://api.openai.com/v1/chat/completions", {
           method: "POST",
@@ -343,7 +382,7 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
             authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
           },
           body: JSON.stringify({
-            model: PROVIDER_MODELS.openai,
+            model,
             temperature: 0.1,
             max_tokens: p.phase === "planning" ? 8192 : 8192,
             response_format: { type: "json_object" },
@@ -353,15 +392,20 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
             ],
           }),
         }), {
-          model: PROVIDER_MODELS.openai,
+          model,
           phase: p.phase,
+          batchIndex: p.batchIndex,
+          batchCount: p.batchCount,
+          signal: p.externalAbort,
           traceId: p.trace?.traceId,
           reviewFingerprint: p.trace?.reviewFingerprint,
+          onAttempt: attemptOutcomeHook(name, model, p, hooks),
         });
       const data = await res.json();
       return data.choices?.[0]?.message?.content ?? "";
     }
     case "anthropic": {
+      const model = PROVIDER_MODELS.anthropic;
       const res = await fetchWithRetries(name, () =>
         fetch("https://api.anthropic.com/v1/messages", {
           method: "POST",
@@ -371,17 +415,21 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
             "anthropic-version": "2023-06-01",
           },
           body: JSON.stringify({
-            model: PROVIDER_MODELS.anthropic,
+            model,
             max_tokens: p.phase === "planning" ? 8192 : 8192,
             temperature: 0.1,
             system: p.system,
             messages: [{ role: "user", content: p.user }],
           }),
         }), {
-          model: PROVIDER_MODELS.anthropic,
+          model,
           phase: p.phase,
+          batchIndex: p.batchIndex,
+          batchCount: p.batchCount,
+          signal: p.externalAbort,
           traceId: p.trace?.traceId,
           reviewFingerprint: p.trace?.reviewFingerprint,
+          onAttempt: attemptOutcomeHook(name, model, p, hooks),
         });
       const data = await res.json();
       return (
@@ -393,6 +441,7 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
     }
     case "azure-openai": {
       const endpoint = (process.env.AZURE_OPENAI_ENDPOINT || "").replace(/\/+$/, "");
+      const model = process.env.AZURE_OPENAI_DEPLOYMENT || "azure-openai";
       const res = await fetchWithRetries(name, () =>
         fetch(
           `${endpoint}/openai/deployments/${process.env.AZURE_OPENAI_DEPLOYMENT}/chat/completions?api-version=2024-08-01-preview`,
@@ -413,10 +462,14 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
             }),
           }
         ), {
-          model: process.env.AZURE_OPENAI_DEPLOYMENT || "azure-openai",
+          model,
           phase: p.phase,
+          batchIndex: p.batchIndex,
+          batchCount: p.batchCount,
+          signal: p.externalAbort,
           traceId: p.trace?.traceId,
           reviewFingerprint: p.trace?.reviewFingerprint,
+          onAttempt: attemptOutcomeHook(name, model, p, hooks),
         });
       const data = await res.json();
       return data.choices?.[0]?.message?.content ?? "";
@@ -432,7 +485,12 @@ async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): 
  * availability fallback are disabled: any failure is durably recorded and
  * the run stops, waiting for explicit user authorization to continue.
  */
-async function callAiReview(p: AiPrompt, hooks?: ReviewRunHooks): Promise<{ text: string; provider: string }> {
+async function callAiReview(p: AiPrompt, hooks?: ReviewRunHooks): Promise<{
+  text: string;
+  provider: string;
+  model: string;
+  requestDurationMs: number;
+}> {
   const chain = providerChain();
   if (chain.length === 0) {
     throw new Error(
@@ -440,13 +498,24 @@ async function callAiReview(p: AiPrompt, hooks?: ReviewRunHooks): Promise<{ text
     );
   }
   const name = chain[0];
+  const model = name === "gemini"
+    ? process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL
+    : PROVIDER_MODELS[name] || "unknown";
+  const requestStartedAt = Date.now();
   try {
     const text = await callProvider(name, p, hooks);
     if (!text.trim()) throw new Error("empty response");
-    return { text, provider: name };
+    return { text, provider: name, model, requestDurationMs: Date.now() - requestStartedAt };
   } catch (error) {
     const status = error instanceof Error && "status" in error && typeof error.status === "number" ? error.status : undefined;
-    const message = safeAiErrorSummary(error);
+    const message = safeAiErrorSummary(error, p.externalAbort);
+    const timeoutCause = message.includes("timeout") ? message : message === "lease_lost" ? message : "none";
+    const aiOutcome = message.startsWith("http_") || ["max_tokens", "empty_response", "provider_response_invalid_json"].includes(message)
+      ? "failed"
+      : "unknown";
+    if (["empty_response", "provider_response_invalid_json"].includes(message)) {
+      await persistAttemptOutcome(p, hooks, "failed", message);
+    }
     aiDebugLog({
       event: "provider_failed",
       phase: p.phase || "review",
@@ -455,12 +524,16 @@ async function callAiReview(p: AiPrompt, hooks?: ReviewRunHooks): Promise<{ text
       batchIndex: p.batchIndex ?? null,
       batchCount: p.batchCount ?? null,
       provider: name,
+      model,
+      requestDurationMs: Date.now() - requestStartedAt,
+      timeoutCause,
+      aiOutcome,
       status: status ?? null,
       errorName: error instanceof Error ? error.name : "UnknownError",
-      error: message,
+      errorClass: message,
     });
-    console.error(`[ai] provider "${name}" failed — stopping (no automatic retries): ${message}`);
-    throw error;
+    console.error(`[ai] provider=${name} model=${model} phase=${p.phase ?? "review"} batch=${p.batchIndex ?? "none"} requestDurationMs=${Date.now() - requestStartedAt} timeoutCause=${timeoutCause} aiOutcome=${aiOutcome} errorClass=${message}`);
+    throw Object.assign(new Error(message, { cause: error }), status === undefined ? {} : { status });
   }
 }
 
@@ -663,6 +736,9 @@ export async function runAIReview(
       ruleFileCount: ruleFiles.length,
     });
 
+    let usedProvider = "";
+    let usedModel = "";
+    let requestDurationMs = 0;
     try {
       // V5.2 §3: an UNKNOWN prior outcome for this batch (request sent, result
       // never durably recorded) requires explicit user confirmation before a
@@ -676,10 +752,9 @@ export async function runAIReview(
         eventKey("batch", batchNumber, "started", startedAt)
       );
       let parsed!: { summary: string; verdict: string; prTitle?: string; findings: any[] };
-      let usedProvider = "";
       {
         hooks?.onEvent?.({ event: "batch_attempt", phase: "review", batchIndex: batchNumber, batchCount: batches.length, attempt: 1, provider: null });
-        const { text, provider } = await callAiReview({
+        const { text, provider, model, requestDurationMs: duration } = await callAiReview({
           system: systemPrompt,
           user: userPrompt,
           trace,
@@ -690,16 +765,19 @@ export async function runAIReview(
           externalAbort: hooks?.externalAbort,
         }, hooks);
         usedProvider = provider;
+        usedModel = model;
+        requestDurationMs = duration;
         try {
           parsed = parseAiReviewResponse(text);
         } catch (parseError) {
           const diagnostics = parseError instanceof Error ? parseError.message : String(parseError);
           // V5.2 §2: invalid JSON = recorded failure + STOP (no corrective call).
+          await hooks?.onJsonRejected?.(batchNumber, "review", "json_rejected");
           await hooks?.criticalEvent?.(
             { event: "json_rejected", stage: "batch", state: "failed", phase: "review", batchIndex: batchNumber, batchCount: batches.length, attempt: 1, detail: diagnostics.slice(0, 500) },
             eventKey("batch", batchNumber, "json_rejected", startedAt)
           );
-          hooks?.onJsonRejected?.(batchNumber, "review", "json_rejected");
+          console.error(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=failed errorClass=json_rejected`);
           throw parseError;
         }
       }
@@ -717,19 +795,24 @@ export async function runAIReview(
             batchCount: batches.length,
             payload: { summary: result.summary, verdict: result.verdict, prTitle: result.prTitle, findings: result.findings },
             provider: usedProvider,
+            model: usedModel,
           },
           identity
         );
       }
+      console.info(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=${identity && hooks?.saveBatch ? "saved" : "unknown"}`);
       await hooks?.criticalEvent?.(
-        { event: "batch_completed", stage: "batch", state: "completed", phase: "review", batchIndex: batchNumber, batchCount: batches.length, provider: usedProvider, findings: findings.length },
+        { event: "batch_completed", stage: "batch", state: "completed", phase: "review", batchIndex: batchNumber, batchCount: batches.length, provider: usedProvider, model: usedModel, durationMs: requestDurationMs, findings: findings.length },
         eventKey("batch", batchNumber, "completed", startedAt)
       );
       console.info(
         `[review] AI batch ${batchNumber}/${batches.length} completed via "${usedProvider}": files=${batch.fileCount} findings=${findings.length}`
       );
     } catch (error) {
-      if (error instanceof InterruptedError) throw error;
+      if (error instanceof InterruptedError) {
+        if (usedProvider) console.error(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=unknown errorName=${error.name}`);
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
       // Durable failed-stage record (best-effort — the critical channel may be
       // the thing that failed; never mask the original error).
@@ -799,15 +882,17 @@ export async function runAIReview(
       { event: "integration_started", stage: "integration", state: "started", phase: "integration", batchIndex: 0, batchCount: 1 },
       eventKey("integration", "started", startedAt)
     );
+    let usedProvider = "";
+    let usedModel = "";
+    let requestDurationMs = 0;
     try {
       // V5.2 §3: uncertain prior outcome for integration → explicit confirmation.
       if (hooks?.attemptOutcome?.(0, "integration") === "unknown") {
         throw new InterruptedError("uncertain AI outcome for integration — explicit confirmation required", "integration");
       }
       let parsed!: { summary: string; verdict: string; prTitle?: string; findings: any[] };
-      let usedProvider = "";
       {
-        const { text, provider } = await callAiReview({
+        const { text, provider, model, requestDurationMs: duration } = await callAiReview({
           system: integrationSystemPrompt,
           user: integrationUserPrompt,
           trace,
@@ -818,15 +903,18 @@ export async function runAIReview(
           externalAbort: hooks?.externalAbort,
         }, hooks);
         usedProvider = provider;
+        usedModel = model;
+        requestDurationMs = duration;
         try {
           parsed = parseAiReviewResponse(text);
         } catch (parseError) {
           const diagnostics = parseError instanceof Error ? parseError.message : String(parseError);
+          await hooks?.onJsonRejected?.(0, "integration", "json_rejected");
           await hooks?.criticalEvent?.(
             { event: "json_rejected", stage: "integration", state: "failed", phase: "integration", batchIndex: 0, attempt: 1, detail: diagnostics.slice(0, 500) },
             eventKey("integration", "json_rejected", startedAt)
           );
-          hooks?.onJsonRejected?.(0, "integration", "json_rejected");
+          console.error(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=failed errorClass=json_rejected`);
           throw parseError;
         }
       }
@@ -859,19 +947,24 @@ export async function runAIReview(
             batchCount: 1,
             payload: { summary: integrationResult.summary, verdict: integrationResult.verdict, prTitle: integrationResult.prTitle, findings: integrationResult.findings },
             provider: usedProvider,
+            model: usedModel,
           },
           identity
         );
       }
+      console.info(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=${identity && hooks?.saveBatch ? "saved" : "unknown"}`);
       await hooks?.criticalEvent?.(
-        { event: "integration_completed", stage: "integration", state: "completed", phase: "integration", batchIndex: 0, provider: usedProvider, findings: integrationFindings.length },
+        { event: "integration_completed", stage: "integration", state: "completed", phase: "integration", batchIndex: 0, provider: usedProvider, model: usedModel, durationMs: requestDurationMs, findings: integrationFindings.length },
         eventKey("integration", "completed", startedAt)
       );
       console.info(
         `[review] cross-batch integration pass completed via "${usedProvider}": files=${integration.fileIds.length} contracts=${integration.contractCount} candidates=${candidates.length} accepted=${integrationFindings.length}`
       );
     } catch (error) {
-      if (error instanceof InterruptedError) throw error;
+      if (error instanceof InterruptedError) {
+        if (usedProvider) console.error(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=unknown errorName=${error.name}`);
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
       try {
         await hooks?.criticalEvent?.(
@@ -988,10 +1081,9 @@ function describeAiStructure(text: string): string {
     parts.push("parseSucceeded=true", `rootType=${Array.isArray(value) ? "array" : typeof value}`);
     if (value && typeof value === "object" && !Array.isArray(value)) {
       const fields = Object.keys(value as Record<string, unknown>);
-      parts.push(`fields=[${fields.slice(0, 12).join(",")}]`);
+      parts.push(`fieldCount=${fields.length}`);
       const raw = value as Record<string, unknown>;
-      const verdictValue = String(raw.verdict ?? "").replace(/["\s]+/g, " ").trim().slice(0, 40);
-      parts.push(`verdict=${verdictValue || "null"}`);
+      parts.push(`verdictType=${raw.verdict === null ? "null" : typeof raw.verdict}`);
       parts.push(`findingsType=${Array.isArray(raw.findings) ? "array" : typeof raw.findings}`);
       parts.push(`findingsCount=${Array.isArray(raw.findings) ? raw.findings.length : "n/a"}`);
       parts.push(`summaryType=${raw.summary === null ? "null" : typeof raw.summary}`);

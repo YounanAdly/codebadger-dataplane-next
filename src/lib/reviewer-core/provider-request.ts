@@ -1,6 +1,9 @@
 interface RetryOptions {
   model?: string;
   phase?: string;
+  batchIndex?: number;
+  batchCount?: number;
+  signal?: AbortSignal;
   wait?: (milliseconds: number) => Promise<void>;
   traceId?: string;
   reviewFingerprint?: string;
@@ -39,9 +42,17 @@ function debugLog(level: DebugLevel, fields: Record<string, unknown>): void {
   else console.info(line);
 }
 
-function safeErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]").slice(0, 400);
+export function classifyAbortCause(error: unknown, signal?: AbortSignal): string {
+  const reason = signal?.aborted ? signal.reason : undefined;
+  const reasonName = reason && typeof reason === "object" && "name" in reason
+    ? String((reason as { name?: unknown }).name)
+    : "";
+  if (reasonName === "TimeoutError") return "provider_request_timeout";
+  if (reasonName === "LeaseLostError") return "lease_lost";
+  if (signal?.aborted) return "external_abort";
+  if (error instanceof Error && error.name === "TimeoutError") return "timeout_signal_unattributed";
+  if (error instanceof Error && /timeout/i.test(error.message)) return "timeout_unattributed";
+  return "transport_error";
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -69,20 +80,11 @@ function geminiQuota(body: string) {
   const daily = error.code === "quota_exceeded" || violations.some((violation) =>
     /per[_\s-]?day|daily/i.test(`${text(violation.quotaId)} ${text(violation.quotaMetric)}`)
   ) || /requests?perday|tokens?perday|per[_\s-]day|daily quota/i.test(message);
-  const labels = violations.map((violation) => {
-    const name = text(violation.quotaId) || text(violation.quotaMetric);
-    const limit = violation.quotaValue;
-    const model = text(record(violation.quotaDimensions).model);
-    return [name, model && `model=${model}`,
-      (typeof limit === "string" || typeof limit === "number") && `limit=${limit}`]
-      .filter(Boolean).join(", ").slice(0, 300);
-  }).filter(Boolean);
   const retryDelayMs = details.reduce((longest, detail) => {
     const match = text(detail.retryDelay).match(/^(\d+(?:\.\d+)?)s$/);
     return match ? Math.max(longest, Math.ceil(Number(match[1]) * 1000)) : longest;
   }, 0);
-  return { zero, daily, retryDelayMs,
-    detail: labels.length ? labels.slice(0, 3).join("; ") : message.replace(/\s+/g, " ").slice(0, 500) };
+  return { zero, daily, retryDelayMs };
 }
 
 function retryAfterMs(header: string | null): number {
@@ -102,6 +104,7 @@ export async function fetchWithRetries(
   const maxRetries = options.maxRetries ?? (provider === "gemini" ? 5 : 3);
   const waitBudgetMs = options.waitBudgetMs ?? 120_000;
   const wait = options.wait || ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const requestStartedAt = Date.now();
   let waitedMs = 0;
   let lastStatus = 0;
   let lastError = "";
@@ -130,6 +133,25 @@ export async function fetchWithRetries(
     try {
       res = await doFetch();
     } catch (error) {
+      const durationMs = Date.now() - attemptStartedAt;
+      const timeoutCause = classifyAbortCause(error, options.signal);
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      if (error && typeof error === "object") {
+        try { Object.defineProperty(error, "timeoutCause", { value: timeoutCause, configurable: true }); } catch { /* diagnostics only */ }
+      }
+      console.error(`[ai-request] ${JSON.stringify({
+        event: "provider_transport_failure",
+        phase: options.phase ?? "unknown",
+        batchIndex: options.batchIndex ?? null,
+        batchCount: options.batchCount ?? null,
+        provider,
+        model: options.model ?? null,
+        requestDurationMs: durationMs,
+        timeoutMs: options.timeoutMs ?? null,
+        timeoutCause,
+        aiOutcome: "unknown",
+        errorName,
+      })}`);
       debugLog("error", {
         event: "provider_attempt_transport_error",
         phase: options.phase ?? null,
@@ -138,18 +160,16 @@ export async function fetchWithRetries(
         provider,
         model: options.model ?? null,
         attempt: attemptNumber,
-        durationMs: Date.now() - attemptStartedAt,
-        errorName: error instanceof Error ? error.name : "UnknownError",
-        error: safeErrorMessage(error),
+        durationMs,
+        timeoutCause,
+        errorName,
       });
       // Durable outcome for transport failures (network/timeout/abort).
-      const aborted = error instanceof Error && error.name === "AbortError";
-      const timedOut = error instanceof Error && /timeout/i.test(error.message);
       await options.onAttempt?.({
         kind: "finished",
         httpAttempt: attemptNumber,
-        durationMs: Date.now() - attemptStartedAt,
-        errorClass: aborted ? "abort" : timedOut ? "timeout" : "network",
+        durationMs,
+        errorClass: timeoutCause,
       });
       throw error;
     }
@@ -167,6 +187,18 @@ export async function fetchWithRetries(
       durationMs: Date.now() - attemptStartedAt,
     });
     if (res.ok) {
+      console.info(`[ai-request] ${JSON.stringify({
+        event: "provider_response_received",
+        phase: options.phase ?? "unknown",
+        batchIndex: options.batchIndex ?? null,
+        batchCount: options.batchCount ?? null,
+        provider,
+        model: options.model ?? null,
+        httpStatus: res.status,
+        requestDurationMs: Date.now() - attemptStartedAt,
+        timeoutCause: "none",
+        aiOutcome: "unknown",
+      })}`);
       // Durable outcome for the successful HTTP attempt (tokens/finishReason
       // are attached by the caller's higher-level outcome event).
       await options.onAttempt?.({
@@ -218,7 +250,7 @@ export async function fetchWithRetries(
       retry: attemptNumber,
       maxRetries,
       delayMs,
-      quotaDetail: quota?.detail ?? null,
+      quotaClass: quota?.zero ? "unallocated" : quota?.daily ? "daily_limit" : quota ? "rate_limit" : null,
     });
     await wait(delayMs);
     waitedMs += delayMs;
@@ -234,7 +266,7 @@ export async function fetchWithRetries(
     attempts,
     status: lastStatus || null,
     retryDelayMs: requestedDelayMs || null,
-    quotaDetail: quota?.detail ?? null,
+    quotaClass: quota?.zero ? "unallocated" : quota?.daily ? "daily_limit" : quota ? "rate_limit" : null,
   });
 
   // Durable final outcome for the last HTTP attempt (V5.2 §4): exhausted —
@@ -245,6 +277,18 @@ export async function fetchWithRetries(
     status: lastStatus || undefined,
     errorClass: lastStatus === 429 ? "rate_limit_429" : lastStatus ? `http_${lastStatus}` : "unknown",
   });
+  console.error(`[ai-request] ${JSON.stringify({
+    event: "provider_response_failed",
+    phase: options.phase ?? "unknown",
+    batchIndex: options.batchIndex ?? null,
+    batchCount: options.batchCount ?? null,
+    provider,
+    model: options.model ?? null,
+    httpStatus: lastStatus || null,
+    requestDurationMs: Date.now() - requestStartedAt,
+    timeoutCause: "none_http_response",
+    aiOutcome: "failed",
+  })}`);
 
   if (lastStatus === 429) {
     const name = options.model ? `${provider} (${options.model})` : provider;
@@ -255,8 +299,8 @@ export async function fetchWithRetries(
         ? "Wait for the daily reset at midnight Pacific Time, choose a model with remaining quota, or enable billing."
         : `Wait${requestedDelayMs ? ` at least ${Math.ceil(requestedDelayMs / 1000)}s` : " for quota to recover"} before retrying; reduce review size or frequency.`;
     throw Object.assign(new Error(
-      `${name} ${reason} (429; ${attempts} request attempt${attempts === 1 ? "" : "s"}). ${action} ${quota?.detail || lastError.slice(0, 500)}`
+      `${name} ${reason} (429; ${attempts} request attempt${attempts === 1 ? "" : "s"}). ${action}`
     ), { status: lastStatus });
   }
-  throw Object.assign(new Error(`${provider} ${lastStatus}: ${lastError.slice(0, 500)}`), { status: lastStatus });
+  throw Object.assign(new Error(`${provider} request failed with HTTP ${lastStatus}.`), { status: lastStatus });
 }

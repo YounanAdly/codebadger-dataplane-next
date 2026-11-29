@@ -86,6 +86,13 @@ export interface ReviewRunHooks {
    *  run sent the request but never durably recorded a result — a replacement
    *  request requires explicit user confirmation (V5.2 §3). */
   attemptOutcome?: (batchIndex: number, phase: "review" | "integration") => "unknown" | "confirmed" | "completed" | "failed" | "rejected" | "none";
+  /** Persist the AI request lifecycle before send and on known failures. */
+  recordAiAttemptOutcome?: (
+    batchIndex: number,
+    phase: "review" | "integration",
+    outcome: "unknown" | "failed" | "rejected",
+    errorClass?: string
+  ) => Promise<void>;
   /** Caller-computed revision fingerprint (from the SAME submitted diff) —
    *  combined with the engine's configHash forms the checkpoint identity. */
   identity?: { revisionFingerprint: string };
@@ -99,8 +106,8 @@ export interface ReviewRunHooks {
   timeBudgetMs?: number;
   /** Lease-loss abort signal — merged into provider calls and publish calls. */
   externalAbort?: AbortSignal;
-  /** JSON contract rejection ledger (per batchIndex/phase) — best-effort. */
-  onJsonRejected?: (batchIndex: number, phase: "review" | "integration", errorClass: string) => void;
+  /** Persist JSON contract rejections before the batch is marked failed. */
+  onJsonRejected?: (batchIndex: number, phase: "review" | "integration", errorClass: string) => Promise<void> | void;
   /** Prior JSON rejection attempts for this identity (from the CP ledger). */
   jsonAttempts?: (batchIndex: number, phase: "review" | "integration") => number;
 }

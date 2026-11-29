@@ -95,11 +95,15 @@ async function enqueueReviewJob(
     void sendReviewAlert(`Durable enqueue failed for ${context.prLabel}`, { provider: spec.provider, error: message.slice(0, 300) });
     return NextResponse.json({ error: "Job registration unavailable — redeliver", detail: message.slice(0, 300) }, { status: 503 });
   }
-  after(() => {
-    const adapter = spec.provider === "GITHUB" ? createGithubAdapter(spec) : createGitLabAdapter(spec);
-    void runReviewJob({ spec, adapter, runId })
-      .then((outcome) => console.info(`[${context.source}] job ${context.prLabel}: ${outcome.status}${outcome.reason ? ` (${outcome.reason})` : ""}`))
-      .catch((error) => console.error(`[${context.source}] unhandled review error:`, safeErrorSummary(error)));
+  after(async () => {
+    try {
+      const adapter = spec.provider === "GITHUB" ? createGithubAdapter(spec) : createGitLabAdapter(spec);
+      const outcome = await runReviewJob({ spec, adapter, runId });
+      console.info(`[${context.source}] job settled runId=${runId} ${context.prLabel}: ${outcome.status}${outcome.reason ? ` reason=${outcome.reason}` : ""}`);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      console.error(`[${context.source}] review escaped runId=${runId} ${context.prLabel} phase=runner outcome=unknown errorName=${errorName}`);
+    }
   });
   return NextResponse.json({ message: "Review queued", runId }, { status: 202 });
 }
