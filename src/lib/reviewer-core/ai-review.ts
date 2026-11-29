@@ -1119,6 +1119,39 @@ export async function executeReview({
     ? aiResult.platforms.map((p: DetectedPlatform) => `${p.name} ${p.confidence.toFixed(2)}`).join(", ")
     : aiResult.platform || "unknown";
 
+  const findingsByFile = new Map<string, any[]>();
+  for (const finding of allFindings) {
+    const file = typeof finding?.file === "string" ? finding.file.trim() : "";
+    if (!file || file.startsWith("(")) continue;
+    const fileFindings = findingsByFile.get(file) ?? [];
+    fileFindings.push(finding);
+    findingsByFile.set(file, fileFindings);
+  }
+  const compactSummaryText = (value: unknown, maxLength: number) => {
+    const text = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+    const safe = text.replace(/([\\`*_{}\[\]()#+.!|><~])/g, "\\$1");
+    return safe.length > maxLength ? `${safe.slice(0, maxLength - 1).trimEnd()}…` : safe;
+  };
+  const fileIssueSummary = [...findingsByFile.entries()]
+    .sort(([fileA], [fileB]) => fileA.localeCompare(fileB))
+    .map(([file, fileFindings]) => {
+      const details = fileFindings.slice(0, 2).map((finding) => {
+        const severity = compactSummaryText(finding.severity || "info", 16).toUpperCase();
+        const title = compactSummaryText(finding.title || "Finding", 72);
+        const explanation = compactSummaryText(finding.explanation || finding.description || "", 100);
+        return `**${severity}** ${title}${explanation ? ` — ${explanation}` : ""}`;
+      });
+      const moreCount = fileFindings.length - details.length;
+      const more = moreCount > 0 ? `; +${moreCount} more finding${moreCount === 1 ? "" : "s"}` : "";
+      const safeFile = file.replace(/`/g, "\\`").replace(/[\r\n\t]+/g, " ");
+      const findingCount = `${fileFindings.length} finding${fileFindings.length === 1 ? "" : "s"}`;
+      return `- \`${safeFile}\` (${findingCount}): ${details.join("; ")}${more}`;
+    })
+    .join("\n");
+  const fileIssueSection = fileIssueSummary
+    ? `### Files with findings\n\n${fileIssueSummary}`
+    : "";
+
   const summaryMd = [
     `## <img src="${LOGO_URL}" width="28" height="28" alt="${COMPANY_NAME}" align="absmiddle" /> ${BOT_NAME}`,
     "",
@@ -1131,6 +1164,7 @@ export async function executeReview({
     `**Findings**: ${badge}`,
     "",
     aiResult.summary || "_(no additional summary)_",
+    ...(fileIssueSection ? ["", fileIssueSection] : []),
     "",
     "---",
     `<sub>Reviewed by **${COMPANY_NAME}** · Platform: **${platformLabel}** · AI: Gemini · Scanner: ${
