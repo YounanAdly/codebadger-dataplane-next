@@ -14,6 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import type { ReviewFileGroup } from "./review-batching.ts";
+import type { AiAttemptStore } from "./ai-store.ts";
 
 export const PROMPT_VERSION = "v5.1";
 export const BATCHING_VERSION = "v5.1";
@@ -48,6 +49,8 @@ export interface SavedPlan {
   batchFileIds: number[][];
   batchCount: number;
   source: "ai" | "deterministic";
+  /** AI attempt that produced the plan — marked checkpointed with the plan. */
+  attemptId?: string | null;
 }
 
 export interface SavedBatch {
@@ -65,6 +68,9 @@ export interface SavedBatch {
   provider?: string | null;
   model?: string | null;
   usage?: Record<string, unknown> | null;
+  /** AI attempt that produced this result — marked checkpointed atomically
+   *  with the checkpoint so its saved response is never re-used or billed. */
+  attemptId?: string | null;
 }
 
 export interface ResumeState {
@@ -82,34 +88,29 @@ export interface ReviewRunHooks {
    * No-op when the run has no durable row (e.g. local reviews).
    */
   criticalEvent?: (event: ReviewEvent, idempotencyKey: string) => Promise<void>;
-  /** Prior AI attempt outcome for (batch, phase): 'unknown' means a previous
-   *  run sent the request but never durably recorded a result — a replacement
-   *  request requires explicit user confirmation (V5.2 §3). */
-  attemptOutcome?: (batchIndex: number, phase: "review" | "integration") => "unknown" | "confirmed" | "completed" | "failed" | "rejected" | "none";
-  /** Persist the AI request lifecycle before send and on known failures. */
-  recordAiAttemptOutcome?: (
-    batchIndex: number,
-    phase: "review" | "integration",
-    outcome: "unknown" | "failed" | "rejected",
-    errorClass?: string
-  ) => Promise<void>;
   /** Caller-computed revision fingerprint (from the SAME submitted diff) —
    *  combined with the engine's configHash forms the checkpoint identity. */
-  identity?: { revisionFingerprint: string };
+  identity?: { revisionFingerprint: string; repositoryId?: string; prNumber?: number };
   savePlan?: (plan: SavedPlan, identity: CheckpointIdentity) => Promise<void> | void;
   /** Called the moment a batch/integration result succeeds (write-as-you-go). */
   saveBatch?: (batch: SavedBatch, identity: CheckpointIdentity) => Promise<void> | void;
   /** Load plan + completed batches for this exact identity, or null. */
   loadResumeState?: (identity: CheckpointIdentity) => Promise<ResumeState | null> | ResumeState | null;
-  /** Soft time budget for the whole run — exceeding it throws InterruptedError
-   *  BEFORE the next batch instead of running into the hard function kill. */
-  timeBudgetMs?: number;
+  /**
+   * Durable AI execution (V6): the attempt store plus invocation deadlines.
+   * Every provider request goes through it — the Control Plane counts the
+   * attempt, saves the response before parsing, and schedules retries. When
+   * absent (local reviews) a single-attempt in-memory store is used.
+   */
+  ai?: {
+    store: AiAttemptStore;
+    /** Epoch ms soft deadline of THIS invocation (attempts are not started
+     *  without a minimum window left and are cut at the deadline). */
+    deadlineAt?: number;
+    minAttemptWindowMs?: number;
+  };
   /** Lease-loss abort signal — merged into provider calls and publish calls. */
   externalAbort?: AbortSignal;
-  /** Persist JSON contract rejections before the batch is marked failed. */
-  onJsonRejected?: (batchIndex: number, phase: "review" | "integration", errorClass: string) => Promise<void> | void;
-  /** Prior JSON rejection attempts for this identity (from the CP ledger). */
-  jsonAttempts?: (batchIndex: number, phase: "review" | "integration") => number;
 }
 
 /** Stable idempotency keys for critical lifecycle events. */

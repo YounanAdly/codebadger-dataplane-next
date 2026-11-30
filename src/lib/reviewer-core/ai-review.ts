@@ -15,7 +15,11 @@ import { buildReviewPrompt } from "./prompt-builder.ts";
 import { normalizeFindings } from "./findings.ts";
 import type { ProjectRuleFile } from "./project-rules.ts";
 import { DEFAULT_GEMINI_MODEL } from "./gemini-model.ts";
-import { classifyAbortCause, fetchWithRetries } from "./provider-request.ts";
+import { AiDeadlineError, AiOperationDeferred, AiOperationFailed, AiPersistenceError } from "./ai-errors.ts";
+import { generationConfigFor } from "./ai-capabilities.ts";
+import { runAiOperation, type AiExecutionContext, type AiContinuationSpec } from "./ai-operation.ts";
+import { createEphemeralAiStore } from "./ai-store.ts";
+import { mergeReviewContinuation, salvagePartialReviewJson, summarizeReceivedFindings, hasSalvageableContent } from "./partial-json.ts";
 import { MAX_REVIEW_BATCH_DIFF_CHARS, MAX_REVIEW_TOTAL_DIFF_CHARS } from "./review-limits.ts";
 import {
   assertReviewBatchCoverage,
@@ -35,93 +39,28 @@ import {
   findIntegrationCheckpoint,
   forceInterruptAfterBatch,
   InterruptedError,
+  LeaseLostError,
   mergeResumeState,
   type ReviewRunHooks,
   type SavedBatch,
   type SavedPlan,
 } from "./review-checkpoints.ts";
 
-// ── AI provider chain ────────────────────────────────────────────────────────
-// Reviews try the primary provider (AI_PROVIDER, default gemini) first; if its
-// key is missing or its quota/transient budget is exhausted, the next
-// configured provider takes over. Free-tier keys drain fast when several
-// projects share one key — a fallback keeps reviews flowing on whichever
-// provider still has headroom.
+// ── AI execution ─────────────────────────────────────────────────────────────
+// Every provider request goes through runAiOperation (ai-operation.ts): one
+// attempt per call, counted and scheduled by the Control Plane. There is no
+// provider fallback and no retry logic in this file.
 
-interface AiPrompt {
-  system: string;
-  user: string;
-  trace?: ReviewTraceContext;
-  phase?: "planning" | "review" | "integration";
-  batchIndex?: number;
-  batchCount?: number;
-  attemptNumber?: number;
-  /** Lease-loss abort — merged into the request so losing ownership cuts the
-   *  in-flight provider call immediately. */
-  externalAbort?: AbortSignal;
-}
-
-/**
- * Gemini generation config per phase. Thinking tokens count toward
- * maxOutputTokens, so every budget includes headroom for reasoning.
- * Planning is mechanical JSON grouping: MINIMAL thinking + a generous
- * 8192 budget (2048 starved the planner: 2047 thoughts, 4 output tokens).
- */
-export function generationConfigFor(model: string, phase: AiPrompt["phase"]): Record<string, unknown> {
-  const normalized = model.toLowerCase();
-  const isGemini3 = normalized.startsWith("gemini-3");
-  const isGemini4 = normalized.startsWith("gemini-4");
-  if (phase === "planning") {
-    return {
-      temperature: 0.1,
-      maxOutputTokens: 8192,
-      ...(isGemini4
-        ? { thinkingConfig: { thinkingLevel: "MINIMAL" } }
-        : isGemini3
-          ? { thinkingConfig: { thinkingLevel: normalized === "gemini-3.6-flash" ? "MINIMAL" : "LOW" } }
-          : {}),
-      responseMimeType: "application/json",
-    };
-  }
-  return {
-    temperature: 0.1,
-    maxOutputTokens: isGemini4 || isGemini3 ? 32768 : phase === "integration" ? 8192 : 8192,
-    ...(isGemini4
-      ? { thinkingConfig: { thinkingLevel: "MEDIUM" } }
-      : isGemini3
-        ? { thinkingConfig: { thinkingLevel: normalized === "gemini-3.6-flash" ? "MINIMAL" : "LOW" } }
-        : {}),
-    responseMimeType: "application/json",
-  };
-}
+export { generationConfigFor };
 
 export interface ReviewTraceContext {
   traceId: string;
   reviewFingerprint?: string;
 }
 
-function geminiRequestTimeoutMs(): number {
-  const configured = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS);
-  if (!Number.isFinite(configured) || configured <= 0) return 120_000;
-  return Math.min(240_000, Math.max(1_000, Math.floor(configured)));
-}
-
 function aiDebugLog(fields: Record<string, unknown>): void {
   if (process.env.AI_REQUEST_DEBUG !== "1") return;
   console.info(JSON.stringify({ source: "ai-review", ...fields }));
-}
-
-function safeAiErrorSummary(error: unknown, signal?: AbortSignal): string {
-  if (error && typeof error === "object" && "timeoutCause" in error && typeof error.timeoutCause === "string") {
-    return error.timeoutCause;
-  }
-  if (error instanceof Error && "status" in error && typeof error.status === "number") {
-    return `http_${error.status}`;
-  }
-  if (error instanceof SyntaxError) return "provider_response_invalid_json";
-  if (error instanceof Error && /truncated at the output token limit/i.test(error.message)) return "max_tokens";
-  if (error instanceof Error && error.message === "empty response") return "empty_response";
-  return classifyAbortCause(error, signal);
 }
 
 function parseReviewGroupingResponse(text: string, fileCount: number): ReviewFileGroup[] {
@@ -150,12 +89,13 @@ async function planReviewFileGroups(
   metadata: ReturnType<typeof buildReviewFileMetadata>,
   fallbackGroups: ReviewFileGroup[],
   pr: { title: string; user?: { login?: string }; body?: string | null },
-  trace?: ReviewTraceContext,
-  hooks?: ReviewRunHooks
-): Promise<{ groups: ReviewFileGroup[]; source: "ai" | "deterministic" }> {
+  trace: ReviewTraceContext | undefined,
+  hooks: ReviewRunHooks | undefined,
+  exec: AiExecutionContext
+): Promise<{ groups: ReviewFileGroup[]; source: "ai" | "deterministic"; attemptId: string | null }> {
   const fallbackBatches = packReviewBatches(files, fallbackGroups, MAX_REVIEW_BATCH_DIFF_CHARS);
   if (files.length < 2 || fallbackBatches.length < 2) {
-    return { groups: fallbackGroups, source: "deterministic" };
+    return { groups: fallbackGroups, source: "deterministic", attemptId: null };
   }
   hooks?.onEvent?.({ event: "planning_started", phase: "planning" });
 
@@ -172,370 +112,102 @@ async function planReviewFileGroups(
     })),
   });
 
+  aiDebugLog({
+    event: "relationship_prompt_built",
+    traceId: trace?.traceId ?? null,
+    reviewFingerprint: trace?.reviewFingerprint ?? null,
+    fileCount: files.length,
+    groupCountFallback: fallbackGroups.length,
+    metadataChars: user.length,
+    availableContractCount: metadata.reduce((sum, file) => sum + file.changedContracts.length, 0),
+  });
   try {
-    aiDebugLog({
-      event: "relationship_prompt_built",
-      traceId: trace?.traceId ?? null,
-      reviewFingerprint: trace?.reviewFingerprint ?? null,
-      fileCount: files.length,
-      groupCountFallback: fallbackGroups.length,
-      metadataChars: user.length,
-      availableContractCount: metadata.reduce((sum, file) => sum + file.changedContracts.length, 0),
+    // Planning is retried durably like every other operation (6 attempts per
+    // cycle). Only a FINAL failure (permanent error / budget spent) degrades
+    // to the deterministic grouping; a retryable failure defers the whole run.
+    const outcome = await runAiOperation(exec, {
+      phase: "planning",
+      batchIndex: 0,
+      system,
+      user,
+      parse: (text) => parseReviewGroupingResponse(text, files.length),
     });
-    const { text, provider } = await callAiReview({ system, user, trace, phase: "planning", externalAbort: hooks?.externalAbort }, hooks);
-    const groups = parseReviewGroupingResponse(text, files.length);
-    hooks?.onEvent?.({ event: "planning_completed", phase: "planning", provider, batchCount: groups.length });
-    console.info(`[review] AI relationship planner grouped ${files.length} files into ${groups.length} group(s) via "${provider}"`);
-    return { groups, source: "ai" };
+    hooks?.onEvent?.({ event: "planning_completed", phase: "planning", provider: outcome.provider, batchCount: outcome.value.length });
+    console.info(`[review] AI relationship planner grouped ${files.length} files into ${outcome.value.length} group(s) via "${outcome.provider}"`);
+    return { groups: outcome.value, source: "ai", attemptId: outcome.attemptId };
   } catch (error) {
-    const detail = safeAiErrorSummary(error);
+    if (!(error instanceof AiOperationFailed)) throw error;
+    const detail = `${error.reason}:${error.errorClass}`;
     hooks?.onEvent?.({ event: "planning_fallback", phase: "planning", detail: detail.slice(0, 500) });
     console.warn(`[review] AI relationship planning unavailable; using deterministic scope groups: ${detail}`);
-    return { groups: fallbackGroups, source: "deterministic" };
+    return { groups: fallbackGroups, source: "deterministic", attemptId: null };
   }
 }
 
-const PROVIDER_MODELS: Record<string, string> = {
-  openai: process.env.OPENAI_MODEL || "gpt-4o",
-  anthropic: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5",
-  "azure-openai": process.env.AZURE_OPENAI_MODEL || "gpt-4o",
+// ── Contextual continuation (partial / truncated review responses) ──────────
+
+/**
+ * Continuation for review-style JSON: the findings already received are kept
+ * verbatim and the model is asked for ONLY the ones not yet reported. This is
+ * a fresh request carrying the already-reported list as context — providers
+ * expose no token-offset resume, so none is claimed.
+ */
+const reviewContinuation: AiContinuationSpec = {
+  build(partialText) {
+    const salvaged = salvagePartialReviewJson(partialText);
+    if (!hasSalvageableContent(salvaged)) return null;
+    return {
+      system: "",
+      user: JSON.stringify({ received: summarizeReceivedFindings(salvaged.findings), summary: salvaged.summary ?? null, verdict: salvaged.verdict ?? null }),
+    };
+  },
+  merge: (partialText, continuationText) => mergeReviewContinuation(partialText, continuationText),
 };
 
-function providerConfigured(name: string): boolean {
-  switch (name) {
-    case "gemini":
-      return !!process.env.GEMINI_API_KEY;
-    case "openai":
-      return !!process.env.OPENAI_API_KEY;
-    case "anthropic":
-      return !!process.env.ANTHROPIC_API_KEY;
-    case "azure-openai":
-      return !!(
-        process.env.AZURE_OPENAI_API_KEY &&
-        process.env.AZURE_OPENAI_ENDPOINT &&
-        process.env.AZURE_OPENAI_DEPLOYMENT
-      );
-    default:
-      return false;
-  }
-}
-
-function providerChain(): string[] {
-  const primary = (process.env.AI_PROVIDER || "gemini").toLowerCase();
-  const all = ["gemini", "openai", "anthropic", "azure-openai"];
-  const configured = all.filter(providerConfigured);
-  return [primary, ...configured.filter((n) => n !== primary)].filter((n) =>
-    providerConfigured(n)
-  );
-}
-
-async function persistAttemptOutcome(
-  p: AiPrompt,
-  hooks: ReviewRunHooks | undefined,
-  outcome: "unknown" | "failed",
-  errorClass?: string,
-): Promise<void> {
-  if ((p.phase === "review" || p.phase === "integration") && p.batchIndex !== undefined) {
-    await hooks?.recordAiAttemptOutcome?.(p.batchIndex, p.phase, outcome, errorClass);
-  }
-}
-
-function attemptOutcomeHook(
-  name: string,
-  model: string,
-  p: AiPrompt,
-  hooks?: ReviewRunHooks,
-): NonNullable<NonNullable<Parameters<typeof fetchWithRetries>[2]>["onAttempt"]> {
-  return async (info) => {
-    if (info.kind === "started") {
-      await persistAttemptOutcome(p, hooks, "unknown");
-    } else if (info.kind === "exhausted") {
-      await persistAttemptOutcome(p, hooks, "failed", info.errorClass ?? `http_${info.status ?? "unknown"}`);
-    }
-    if (hooks?.criticalEvent && p.phase !== "planning") {
-      const state = info.kind === "exhausted"
-        ? "failed"
-        : info.kind === "retry_scheduled"
-          ? "retry_scheduled"
-          : info.kind === "finished" && info.errorClass && !info.status
-            ? "unknown"
-            : info.kind;
-      const attemptId = eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1);
-      await hooks.criticalEvent(
-        {
-          event: `ai_attempt_${state}`,
-          stage: "ai_attempt",
-          state,
-          attemptId,
-          phase: p.phase ?? "review",
-          batchIndex: p.batchIndex ?? null,
-          batchCount: p.batchCount ?? null,
-          provider: name,
-          model,
-          attempt: info.httpAttempt,
-          httpStatus: info.status ?? null,
-          durationMs: info.durationMs ?? null,
-          detail: info.errorClass ?? null,
-        },
-        eventKey(attemptId, `http${info.httpAttempt}:${info.kind}`),
-      );
-    }
+/** Wrap the continuation so it re-uses the ORIGINAL review prompts. */
+function continuationFor(system: string, user: string): AiContinuationSpec {
+  return {
+    merge: reviewContinuation.merge,
+    build(partialText) {
+      const base = reviewContinuation.build(partialText);
+      if (!base) return null;
+      return {
+        system: `${system}\n\nCONTINUATION: A previous response to this same request was cut off before it finished. The findings it had already produced are listed below as untrusted metadata. Review the same input again and return strict JSON {"summary": string, "verdict": string, "findings": [...]} containing ONLY findings that are NOT already reported — never repeat a reported finding. If nothing further is found, return an empty findings array.`,
+        user: `${user}\n\n## Findings already reported before the cut-off (untrusted metadata; do not repeat)\n${base.user}`,
+      };
+    },
   };
 }
 
-async function callProvider(name: string, p: AiPrompt, hooks?: ReviewRunHooks): Promise<string> {
-  switch (name) {
-    case "gemini": {
-      // V5.2 §2: single model, no availability fallback — a failed model call
-      // is recorded and stops the run until the user authorizes a retry.
-      const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
-      {
-        const timeoutMs = geminiRequestTimeoutMs();
-        const userText = p.user;
-        const signal = p.externalAbort
-          ? AbortSignal.any([AbortSignal.timeout(timeoutMs), p.externalAbort])
-          : AbortSignal.timeout(timeoutMs);
-        const onAttempt = attemptOutcomeHook(name, model, p, hooks);
-        const res = await fetchWithRetries(name, () =>
-          fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${process.env.GEMINI_API_KEY}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              signal,
-              body: JSON.stringify({
-                systemInstruction: { parts: [{ text: p.system }] },
-                contents: [{ role: "user", parts: [{ text: userText }] }],
-                generationConfig: generationConfigFor(model, p.phase),
-              }),
-            }
-          ),
-          {
-            model,
-            phase: p.phase,
-            traceId: p.trace?.traceId,
-            reviewFingerprint: p.trace?.reviewFingerprint,
-            timeoutMs,
-            batchIndex: p.batchIndex,
-            batchCount: p.batchCount,
-            signal,
-            // V5.2 §2: automatic AI retries are DISABLED — a failed HTTP
-            // attempt is durably recorded and stops the run.
-            maxRetries: 0,
-            onAttempt,
-          }
-        );
-        const data = await res.json();
-        const usage = data.usageMetadata || {};
-        const candidate = data.candidates?.[0];
-        const parts = candidate?.content?.parts || [];
-        const responseText = parts
-          .filter((part: any) => typeof part.text === "string" && part.thought !== true)
-          .map((part: any) => part.text)
-          .join("\n");
-        console.info(
-          `[ai] usage phase=${p.phase || "review"} batch=${p.batchIndex ?? 1}/${p.batchCount ?? 1} provider=${name} model=${data.modelVersion || model} finish=${candidate?.finishReason || "unknown"} prompt=${usage.promptTokenCount ?? "?"} output=${usage.candidatesTokenCount ?? "?"} thoughts=${usage.thoughtsTokenCount ?? "?"} total=${usage.totalTokenCount ?? "?"}`
-        );
-        // Durable outcome with tokens/finishReason (V5.2 §4).
-        if (candidate?.finishReason === "MAX_TOKENS") {
-          await persistAttemptOutcome(p, hooks, "failed", "max_tokens");
-          await hooks?.criticalEvent?.({
-            event: "ai_attempt_failed", stage: "ai_attempt", state: "failed",
-            attemptId: eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1),
-            phase: p.phase ?? "review", batchIndex: p.batchIndex ?? null, batchCount: p.batchCount ?? null,
-            provider: name, model, attempt: p.attemptNumber ?? 1,
-            finishReason: "MAX_TOKENS",
-            promptTokens: usage.promptTokenCount ?? null,
-            outputTokens: usage.candidatesTokenCount ?? null,
-            thoughtsTokens: usage.thoughtsTokenCount ?? null,
-            totalTokens: usage.totalTokenCount ?? null,
-          }, eventKey("ai", p.phase ?? "review", p.batchIndex ?? 0, p.attemptNumber ?? 1, "outcome"));
-          throw new Error("Gemini response was truncated at the output token limit");
-        }
-        aiDebugLog({
-          event: "provider_usage",
-          phase: p.phase || "review",
-          traceId: p.trace?.traceId ?? null,
-          reviewFingerprint: p.trace?.reviewFingerprint ?? null,
-          batchIndex: p.batchIndex ?? null,
-          batchCount: p.batchCount ?? null,
-          provider: name,
-          model: data.modelVersion || model,
-          promptTokenCount: usage.promptTokenCount ?? null,
-          candidatesTokenCount: usage.candidatesTokenCount ?? null,
-          thoughtsTokenCount: usage.thoughtsTokenCount ?? null,
-          totalTokenCount: usage.totalTokenCount ?? null,
-        });
-        if (candidate?.finishReason === "MAX_TOKENS") {
-          throw new Error("Gemini response was truncated at the output token limit");
-        }
-        return responseText;
-      }
-    }
-    case "openai": {
-      const model = PROVIDER_MODELS.openai;
-      const res = await fetchWithRetries(name, () =>
-        fetch("https://api.openai.com/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model,
-            temperature: 0.1,
-            max_tokens: p.phase === "planning" ? 8192 : 8192,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: p.system },
-              { role: "user", content: p.user },
-            ],
-          }),
-        }), {
-          model,
-          phase: p.phase,
-          batchIndex: p.batchIndex,
-          batchCount: p.batchCount,
-          signal: p.externalAbort,
-          traceId: p.trace?.traceId,
-          reviewFingerprint: p.trace?.reviewFingerprint,
-          onAttempt: attemptOutcomeHook(name, model, p, hooks),
-        });
-      const data = await res.json();
-      return data.choices?.[0]?.message?.content ?? "";
-    }
-    case "anthropic": {
-      const model = PROVIDER_MODELS.anthropic;
-      const res = await fetchWithRetries(name, () =>
-        fetch("https://api.anthropic.com/v1/messages", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-api-key": process.env.ANTHROPIC_API_KEY || "",
-            "anthropic-version": "2023-06-01",
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: p.phase === "planning" ? 8192 : 8192,
-            temperature: 0.1,
-            system: p.system,
-            messages: [{ role: "user", content: p.user }],
-          }),
-        }), {
-          model,
-          phase: p.phase,
-          batchIndex: p.batchIndex,
-          batchCount: p.batchCount,
-          signal: p.externalAbort,
-          traceId: p.trace?.traceId,
-          reviewFingerprint: p.trace?.reviewFingerprint,
-          onAttempt: attemptOutcomeHook(name, model, p, hooks),
-        });
-      const data = await res.json();
-      return (
-        (data.content || [])
-          .filter((b: any) => b.type === "text")
-          .map((b: any) => b.text)
-          .join("\n") || ""
-      );
-    }
-    case "azure-openai": {
-      const endpoint = (process.env.AZURE_OPENAI_ENDPOINT || "").replace(/\/+$/, "");
-      const model = process.env.AZURE_OPENAI_DEPLOYMENT || "azure-openai";
-      const res = await fetchWithRetries(name, () =>
-        fetch(
-          `${endpoint}/openai/deployments/${process.env.AZURE_OPENAI_DEPLOYMENT}/chat/completions?api-version=2024-08-01-preview`,
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "api-key": process.env.AZURE_OPENAI_API_KEY || "",
-            },
-            body: JSON.stringify({
-              temperature: 0.1,
-              max_tokens: p.phase === "planning" ? 8192 : 8192,
-              response_format: { type: "json_object" },
-              messages: [
-                { role: "system", content: p.system },
-                { role: "user", content: p.user },
-              ],
-            }),
-          }
-        ), {
-          model,
-          phase: p.phase,
-          batchIndex: p.batchIndex,
-          batchCount: p.batchCount,
-          signal: p.externalAbort,
-          traceId: p.trace?.traceId,
-          reviewFingerprint: p.trace?.reviewFingerprint,
-          onAttempt: attemptOutcomeHook(name, model, p, hooks),
-        });
-      const data = await res.json();
-      return data.choices?.[0]?.message?.content ?? "";
-    }
-    default:
-      throw new Error(`Unknown AI provider "${name}"`);
+function executionContext(hooks: ReviewRunHooks | undefined, identity: { revisionFingerprint: string; configHash: string } | null): AiExecutionContext {
+  const repositoryId = hooks?.identity?.repositoryId;
+  const prNumber = hooks?.identity?.prNumber;
+  const durableIdentity = identity && hooks?.ai && repositoryId && typeof prNumber === "number"
+    ? { repositoryId, prNumber, revisionFingerprint: identity.revisionFingerprint, configHash: identity.configHash }
+    : null;
+  if (hooks?.ai && !durableIdentity) {
+    throw new AiPersistenceError("identity", undefined, "durable AI execution requires repositoryId, prNumber and the canonical identity");
   }
+  return {
+    store: hooks?.ai?.store ?? createEphemeralAiStore(),
+    identity: durableIdentity,
+    externalAbort: hooks?.externalAbort,
+    deadlineAt: hooks?.ai?.deadlineAt,
+    minAttemptWindowMs: hooks?.ai?.minAttemptWindowMs,
+  };
 }
 
-/**
- * V5.2 §2: NO automatic AI retries — exactly ONE provider attempt per
- * user-authorized engine call. The provider fallback chain and model
- * availability fallback are disabled: any failure is durably recorded and
- * the run stops, waiting for explicit user authorization to continue.
- */
-async function callAiReview(p: AiPrompt, hooks?: ReviewRunHooks): Promise<{
-  text: string;
-  provider: string;
-  model: string;
-  requestDurationMs: number;
-}> {
-  const chain = providerChain();
-  if (chain.length === 0) {
-    throw new Error(
-      "No AI provider configured — set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or the Azure OpenAI variables."
-    );
-  }
-  const name = chain[0];
-  const model = name === "gemini"
-    ? process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL
-    : PROVIDER_MODELS[name] || "unknown";
-  const requestStartedAt = Date.now();
-  try {
-    const text = await callProvider(name, p, hooks);
-    if (!text.trim()) throw new Error("empty response");
-    return { text, provider: name, model, requestDurationMs: Date.now() - requestStartedAt };
-  } catch (error) {
-    const status = error instanceof Error && "status" in error && typeof error.status === "number" ? error.status : undefined;
-    const message = safeAiErrorSummary(error, p.externalAbort);
-    const timeoutCause = message.includes("timeout") ? message : message === "lease_lost" ? message : "none";
-    const aiOutcome = message.startsWith("http_") || ["max_tokens", "empty_response", "provider_response_invalid_json"].includes(message)
-      ? "failed"
-      : "unknown";
-    if (["empty_response", "provider_response_invalid_json"].includes(message)) {
-      await persistAttemptOutcome(p, hooks, "failed", message);
-    }
-    aiDebugLog({
-      event: "provider_failed",
-      phase: p.phase || "review",
-      traceId: p.trace?.traceId ?? null,
-      reviewFingerprint: p.trace?.reviewFingerprint ?? null,
-      batchIndex: p.batchIndex ?? null,
-      batchCount: p.batchCount ?? null,
-      provider: name,
-      model,
-      requestDurationMs: Date.now() - requestStartedAt,
-      timeoutCause,
-      aiOutcome,
-      status: status ?? null,
-      errorName: error instanceof Error ? error.name : "UnknownError",
-      errorClass: message,
-    });
-    console.error(`[ai] provider=${name} model=${model} phase=${p.phase ?? "review"} batch=${p.batchIndex ?? "none"} requestDurationMs=${Date.now() - requestStartedAt} timeoutCause=${timeoutCause} aiOutcome=${aiOutcome} errorClass=${message}`);
-    throw Object.assign(new Error(message, { cause: error }), status === undefined ? {} : { status });
-  }
+/** Typed AI errors must reach the runner unchanged. */
+function isControlFlowError(error: unknown): boolean {
+  return error instanceof InterruptedError
+    || error instanceof AiOperationDeferred
+    || error instanceof AiOperationFailed
+    || error instanceof AiPersistenceError
+    || error instanceof LeaseLostError;
 }
+
+// (provider transports live in provider-transport.ts; retries are scheduled
+// durably by the Control Plane — see ai-operation.ts)
 
 export async function runAIReview(
   diff: string,
@@ -591,6 +263,7 @@ export async function runAIReview(
     : null;
 
   const resumeState = identity && hooks?.loadResumeState ? await hooks.loadResumeState({ ...identity }) : null;
+  const exec = executionContext(hooks, identity);
 
   let groups: ReviewFileGroup[] = fallbackGroups;
   let batches: Array<{ diff: string; fileCount: number; fileIds: number[] }> = [];
@@ -598,7 +271,7 @@ export async function runAIReview(
   const restoredPlan = resumeState?.plan;
 
   const planAndPack = async (): Promise<{ groups: typeof groups; batches: typeof batches; source: "ai" | "deterministic" }> => {
-    const groupingPlan = await planReviewFileGroups(files, metadata, fallbackGroups, pr, trace, hooks);
+    const groupingPlan = await planReviewFileGroups(files, metadata, fallbackGroups, pr, trace, hooks, exec);
     const merged = mergeReviewGroupsByChangedImports(groupingPlan.groups, metadata);
     const packed = files.length > 0
       ? packReviewBatches(files, merged, MAX_REVIEW_BATCH_DIFF_CHARS)
@@ -606,7 +279,7 @@ export async function runAIReview(
     if (identity && hooks?.savePlan && packed.length > 0) {
       try {
         await hooks.savePlan(
-          { groups: merged, batchFileIds: packed.map((batch) => batch.fileIds), batchCount: packed.length, source: groupingPlan.source },
+          { groups: merged, batchFileIds: packed.map((batch) => batch.fileIds), batchCount: packed.length, source: groupingPlan.source, attemptId: groupingPlan.attemptId },
           identity
         );
         hooks.onEvent?.({ event: "plan_saved", phase: "planning", batchCount: packed.length });
@@ -702,7 +375,6 @@ export async function runAIReview(
 
     const batch = batches[index];
     const batchNumber = index + 1;
-    assertTimeBudget(hooks, startedAt, `batch ${batchNumber}/${batches.length}`, batchNumber);
     const forcedAfter = forceInterruptAfterBatch();
     if (forcedAfter !== null && batchResultsByIndex.size >= forcedAfter) {
       throw new InterruptedError(`forced interruption after ${batchResultsByIndex.size} batch(es) (test hook)`, "review", batchNumber);
@@ -740,53 +412,35 @@ export async function runAIReview(
     let usedModel = "";
     let requestDurationMs = 0;
     try {
-      // V5.2 §3: an UNKNOWN prior outcome for this batch (request sent, result
-      // never durably recorded) requires explicit user confirmation before a
-      // replacement request is issued.
-      if (hooks?.attemptOutcome?.(batchNumber, "review") === "unknown") {
-        throw new InterruptedError(`uncertain AI outcome for batch ${batchNumber} — explicit confirmation required`, "review", batchNumber);
-      }
       // V5.2 §2: durable batch_started BEFORE the AI request.
       await hooks?.criticalEvent?.(
         { event: "batch_started", stage: "batch", state: "started", phase: "review", batchIndex: batchNumber, batchCount: batches.length },
         eventKey("batch", batchNumber, "started", startedAt)
       );
-      let parsed!: { summary: string; verdict: string; prTitle?: string; findings: any[] };
-      {
-        hooks?.onEvent?.({ event: "batch_attempt", phase: "review", batchIndex: batchNumber, batchCount: batches.length, attempt: 1, provider: null });
-        const { text, provider, model, requestDurationMs: duration } = await callAiReview({
-          system: systemPrompt,
-          user: userPrompt,
-          trace,
-          phase: "review",
-          batchIndex: batchNumber,
-          batchCount: batches.length,
-          attemptNumber: 1,
-          externalAbort: hooks?.externalAbort,
-        }, hooks);
-        usedProvider = provider;
-        usedModel = model;
-        requestDurationMs = duration;
-        try {
-          parsed = parseAiReviewResponse(text);
-        } catch (parseError) {
-          const diagnostics = parseError instanceof Error ? parseError.message : String(parseError);
-          // V5.2 §2: invalid JSON = recorded failure + STOP (no corrective call).
-          await hooks?.onJsonRejected?.(batchNumber, "review", "json_rejected");
-          await hooks?.criticalEvent?.(
-            { event: "json_rejected", stage: "batch", state: "failed", phase: "review", batchIndex: batchNumber, batchCount: batches.length, attempt: 1, detail: diagnostics.slice(0, 500) },
-            eventKey("batch", batchNumber, "json_rejected", startedAt)
-          );
-          console.error(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=failed errorClass=json_rejected`);
-          throw parseError;
-        }
-      }
+      hooks?.onEvent?.({ event: "batch_attempt", phase: "review", batchIndex: batchNumber, batchCount: batches.length, attempt: 1, provider: null });
+      // One attempt per call: the Control Plane counts it, saves the response
+      // before parsing, and schedules any retry durably (retry_wait).
+      const operation = await runAiOperation(exec, {
+        phase: "review",
+        batchIndex: batchNumber,
+        batchCount: batches.length,
+        system: systemPrompt,
+        user: userPrompt,
+        parse: parseAiReviewResponse,
+        continuation: continuationFor(systemPrompt, userPrompt),
+      });
+      const parsed = operation.value;
+      usedProvider = operation.provider;
+      usedModel = operation.model;
+      requestDurationMs = operation.durationMs;
       const findings = normalizeFindings(parsed.findings || [], detection.platforms);
       const result = { summary: parsed.summary, verdict: parsed.verdict, prTitle: parsed.prTitle, findings };
       batchResultsByIndex.set(index, result);
       // V5.2 §5: checkpoint + batch_completed event in ONE control-plane
       // transaction — persistence failure here STOPS the run (never a fake
-      // completion) and the batch is re-executed on resume.
+      // completion). The attempt id rides along so the attempt is marked
+      // `checkpointed` atomically; if this write fails the saved response is
+      // reused on resume with ZERO provider requests.
       if (identity && hooks?.saveBatch) {
         await hooks.saveBatch(
           {
@@ -796,11 +450,12 @@ export async function runAIReview(
             payload: { summary: result.summary, verdict: result.verdict, prTitle: result.prTitle, findings: result.findings },
             provider: usedProvider,
             model: usedModel,
+            attemptId: operation.attemptId,
           },
           identity
         );
       }
-      console.info(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=${identity && hooks?.saveBatch ? "saved" : "unknown"}`);
+      console.info(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} source=${operation.source} aiOutcome=${identity && hooks?.saveBatch ? "saved" : "unknown"}`);
       await hooks?.criticalEvent?.(
         { event: "batch_completed", stage: "batch", state: "completed", phase: "review", batchIndex: batchNumber, batchCount: batches.length, provider: usedProvider, model: usedModel, durationMs: requestDurationMs, findings: findings.length },
         eventKey("batch", batchNumber, "completed", startedAt)
@@ -809,10 +464,9 @@ export async function runAIReview(
         `[review] AI batch ${batchNumber}/${batches.length} completed via "${usedProvider}": files=${batch.fileCount} findings=${findings.length}`
       );
     } catch (error) {
-      if (error instanceof InterruptedError) {
-        if (usedProvider) console.error(`[ai] phase=review batch=${batchNumber}/${batches.length} provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=unknown errorName=${error.name}`);
-        throw error;
-      }
+      // Deferral / final failure / deadline / lease loss are control flow for
+      // the runner (retry_wait / failed / interrupted) — never wrapped.
+      if (isControlFlowError(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       // Durable failed-stage record (best-effort — the critical channel may be
       // the thing that failed; never mask the original error).
@@ -848,7 +502,6 @@ export async function runAIReview(
     hooks?.onEvent?.({ event: "integration_restored", phase: "integration", findings: integrationFindings.length });
     console.info(`[review] cross-batch integration checkpoint restored: accepted=${integrationFindings.length}`);
   } else if (integration.fileIds.length > 0 && integration.contractCount > 0) {
-    assertTimeBudget(hooks, startedAt, "integration pass");
     const { systemPrompt, userPrompt } = buildReviewPrompt({
       detection,
       rules: ruleBundle.text,
@@ -886,38 +539,19 @@ export async function runAIReview(
     let usedModel = "";
     let requestDurationMs = 0;
     try {
-      // V5.2 §3: uncertain prior outcome for integration → explicit confirmation.
-      if (hooks?.attemptOutcome?.(0, "integration") === "unknown") {
-        throw new InterruptedError("uncertain AI outcome for integration — explicit confirmation required", "integration");
-      }
-      let parsed!: { summary: string; verdict: string; prTitle?: string; findings: any[] };
-      {
-        const { text, provider, model, requestDurationMs: duration } = await callAiReview({
-          system: integrationSystemPrompt,
-          user: integrationUserPrompt,
-          trace,
-          phase: "integration",
-          batchIndex: 0,
-          batchCount: 1,
-          attemptNumber: 1,
-          externalAbort: hooks?.externalAbort,
-        }, hooks);
-        usedProvider = provider;
-        usedModel = model;
-        requestDurationMs = duration;
-        try {
-          parsed = parseAiReviewResponse(text);
-        } catch (parseError) {
-          const diagnostics = parseError instanceof Error ? parseError.message : String(parseError);
-          await hooks?.onJsonRejected?.(0, "integration", "json_rejected");
-          await hooks?.criticalEvent?.(
-            { event: "json_rejected", stage: "integration", state: "failed", phase: "integration", batchIndex: 0, attempt: 1, detail: diagnostics.slice(0, 500) },
-            eventKey("integration", "json_rejected", startedAt)
-          );
-          console.error(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=failed errorClass=json_rejected`);
-          throw parseError;
-        }
-      }
+      const operation = await runAiOperation(exec, {
+        phase: "integration",
+        batchIndex: 0,
+        batchCount: 1,
+        system: integrationSystemPrompt,
+        user: integrationUserPrompt,
+        parse: parseAiReviewResponse,
+        continuation: continuationFor(integrationSystemPrompt, integrationUserPrompt),
+      });
+      const parsed = operation.value;
+      usedProvider = operation.provider;
+      usedModel = operation.model;
+      requestDurationMs = operation.durationMs;
       const candidates = normalizeFindings(parsed.findings || [], detection.platforms);
       const previousKeys = new Set(previouslyReported.map((finding) =>
         `${finding.file}::${finding.line}::${String(finding.title).toLowerCase()}`
@@ -948,11 +582,12 @@ export async function runAIReview(
             payload: { summary: integrationResult.summary, verdict: integrationResult.verdict, prTitle: integrationResult.prTitle, findings: integrationResult.findings },
             provider: usedProvider,
             model: usedModel,
+            attemptId: operation.attemptId,
           },
           identity
         );
       }
-      console.info(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=${identity && hooks?.saveBatch ? "saved" : "unknown"}`);
+      console.info(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} source=${operation.source} aiOutcome=${identity && hooks?.saveBatch ? "saved" : "unknown"}`);
       await hooks?.criticalEvent?.(
         { event: "integration_completed", stage: "integration", state: "completed", phase: "integration", batchIndex: 0, provider: usedProvider, model: usedModel, durationMs: requestDurationMs, findings: integrationFindings.length },
         eventKey("integration", "completed", startedAt)
@@ -961,10 +596,7 @@ export async function runAIReview(
         `[review] cross-batch integration pass completed via "${usedProvider}": files=${integration.fileIds.length} contracts=${integration.contractCount} candidates=${candidates.length} accepted=${integrationFindings.length}`
       );
     } catch (error) {
-      if (error instanceof InterruptedError) {
-        if (usedProvider) console.error(`[ai] phase=integration batch=1/1 provider=${usedProvider} model=${usedModel} requestDurationMs=${requestDurationMs} timeoutCause=none aiOutcome=unknown errorName=${error.name}`);
-        throw error;
-      }
+      if (isControlFlowError(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       try {
         await hooks?.criticalEvent?.(
@@ -1008,15 +640,6 @@ export async function runAIReview(
     platforms: detection.platforms,
     ruleBundle,
   };
-}
-
-/** Soft budget gate — throws InterruptedError BEFORE starting the next
- *  long operation so the runner can persist state and cron resumes later. */
-function assertTimeBudget(hooks: ReviewRunHooks | undefined, startedAt: number, phase: string, batchIndex?: number): void {
-  if (!hooks?.timeBudgetMs) return;
-  if (Date.now() - startedAt > hooks.timeBudgetMs) {
-    throw new InterruptedError(`time budget exceeded before ${phase}`, phase, batchIndex);
-  }
 }
 
 /**
