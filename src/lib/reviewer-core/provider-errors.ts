@@ -1,4 +1,12 @@
+import { AiOperationDeferred, AiOperationFailed } from "./ai-errors.ts";
+
 type ProviderFailure = { provider: string; message: string; status?: number };
+
+/** Failure classes that mean "the provider is temporarily unavailable". */
+const TEMPORARY_PROVIDER_CLASSES = new Set([
+  "provider_unavailable", "provider_overloaded", "provider_error", "provider_timeout",
+  "provider_request_timeout", "rate_limited", "network_error",
+]);
 
 /** Keep private diagnostics on the server and carry an explicit outage code. */
 export function allProvidersFailed(failures: ProviderFailure[]): Error {
@@ -10,7 +18,10 @@ export function allProvidersFailed(failures: ProviderFailure[]): Error {
 }
 
 export function localReviewFailure(error: unknown) {
-  const unavailable = error instanceof Error && "code" in error && error.code === "AI_PROVIDER_UNAVAILABLE";
+  const unavailable =
+    (error instanceof Error && "code" in error && error.code === "AI_PROVIDER_UNAVAILABLE") ||
+    (error instanceof AiOperationFailed && TEMPORARY_PROVIDER_CLASSES.has(error.errorClass)) ||
+    error instanceof AiOperationDeferred;
   return {
     status: unavailable ? 503 : 502,
     body: unavailable

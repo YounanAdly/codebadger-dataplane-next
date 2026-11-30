@@ -474,7 +474,35 @@ export interface ReviewJobClaim {
   leaseToken?: string;
   leaseEpoch?: number;
   leaseTtlMs?: number;
+  /** claim-next: what kind of work was claimed (V6). */
+  kind?: "queued" | "interrupted" | "retry" | "recovery" | "title";
+  /** claim: a retry_wait run that is not due yet. */
+  retryNotBefore?: string;
   run?: {
+    provider: string | null;
+    repositoryId: string | null;
+    prNumber: number | null;
+    eventType: string;
+    revision: string | null;
+    jobPayload: Record<string, unknown> | null;
+    traceId: string | null;
+  };
+  /** kind === "title": a PR-title operation claimed from the queue (V6). */
+  title?: TitleClaim;
+  /** Set by the client when the Control Plane could not be reached or
+   *  answered with an error — distinguishes an outage from an empty queue. */
+  failure?: { status: number | null; reason: string };
+}
+
+export interface TitleClaim {
+  titleOperationId: string;
+  claimToken: string;
+  resume: "generate" | "apply";
+  originalTitle: string | null;
+  generatedTitle: string | null;
+  repositoryId: string;
+  prNumber: number;
+  run: {
     provider: string | null;
     repositoryId: string | null;
     prNumber: number | null;
@@ -511,6 +539,30 @@ function cpHeaders(): Record<string, string> {
   };
 }
 
+/**
+ * Authenticated JSON POST to a Control Plane ingest endpoint. Resolves with
+ * the HTTP status and parsed body (null when not JSON); rejects only on
+ * transport failure/timeout or when the control plane is not configured.
+ * Used by the durable AI-attempt and PR-title clients.
+ */
+export async function cpPostJson(path: string, body: unknown, timeoutMs = 10_000): Promise<{ status: number; data: any }> {
+  const url = cpUrl(path);
+  if (!url) throw Object.assign(new Error("control plane not configured"), { code: "cp_not_configured" });
+  const res = await fetch(url, {
+    method: "POST",
+    headers: cpHeaders(),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+    redirect: "manual",
+  });
+  const data = await res.json().catch(() => null);
+  return { status: res.status, data };
+}
+
+export function isControlPlaneConfigured(): boolean {
+  return cpUrl("/") !== null;
+}
+
 /** Durable registration — MUST succeed before the webhook acknowledges. */
 export async function registerReviewJob(spec: ReviewJobRegistration): Promise<{ queued: boolean; runId: string; existed: boolean; pendingUpdate: boolean } | null> {
   const url = cpUrl("/api/ingest/review-jobs/register");
@@ -542,6 +594,7 @@ export async function claimReviewJob(payload: {
     signal: AbortSignal.timeout(10000),
   });
   const data = await res.json().catch(() => ({ claimed: false, reason: "invalid_response" }));
+  if (res.status === 403 && data?.error === "project_inactive") return { claimed: false, reason: "project_inactive" };
   if (!res.ok && res.status !== 409) {
     throw Object.assign(new Error(`review-jobs/claim failed: ${res.status}`), { status: res.status });
   }
@@ -555,7 +608,7 @@ export async function bindReviewJob(payload: {
   leaseEpoch: number;
   traceId?: string | null;
   canonical: CanonicalIdentityPayload;
-}): Promise<{ bound: boolean; reason?: string; duplicate?: boolean; switched?: boolean; runId?: string; leaseToken?: string; leaseEpoch?: number }> {
+}): Promise<{ bound: boolean; reason?: string; duplicate?: boolean; switched?: boolean; runId?: string; leaseToken?: string; leaseEpoch?: number; retryNotBefore?: string }> {
   const url = cpUrl("/api/ingest/review-jobs/bind");
   if (!url) throw new Error("control plane not configured");
   const res = await fetch(url, {
@@ -565,10 +618,11 @@ export async function bindReviewJob(payload: {
     signal: AbortSignal.timeout(10000),
   });
   const data = await res.json().catch(() => ({ bound: false, reason: "invalid_response" }));
+  if (res.status === 403 && data?.error === "project_inactive") return { bound: false, reason: "project_inactive" };
   if (!res.ok && res.status !== 409) {
     throw Object.assign(new Error(`review-jobs/bind failed: ${res.status}`), { status: res.status });
   }
-  return data as { bound: boolean; reason?: string; duplicate?: boolean; switched?: boolean; runId?: string; leaseToken?: string; leaseEpoch?: number };
+  return data as { bound: boolean; reason?: string; duplicate?: boolean; switched?: boolean; runId?: string; leaseToken?: string; leaseEpoch?: number; retryNotBefore?: string };
 }
 
 /**
@@ -609,17 +663,31 @@ export async function appendCriticalReviewEvent(lease: ReviewLeaseRef, event: Re
   });
 }
 
+/**
+ * Atomically claim the next unit of work (review run or PR-title operation).
+ * Never throws: an unreachable/erroring Control Plane is reported through
+ * `failure` so the worker endpoint can answer with a non-2xx status instead of
+ * pretending the queue was empty.
+ */
 export async function claimNextReviewJob(): Promise<ReviewJobClaim> {
   const url = cpUrl("/api/ingest/review-jobs/claim-next");
-  if (!url) return { claimed: false, reason: "not_configured" };
-  const res = await fetch(url, {
-    method: "POST",
-    headers: cpHeaders(),
-    body: JSON.stringify({}),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) return { claimed: false, reason: `http_${res.status}` };
-  return res.json();
+  if (!url) return { claimed: false, reason: "not_configured", failure: { status: null, reason: "not_configured" } };
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: cpHeaders(),
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (error) {
+    const reason = error instanceof Error && error.name === "TimeoutError" ? "control_plane_timeout" : "control_plane_unreachable";
+    return { claimed: false, reason, failure: { status: null, reason } };
+  }
+  const data = await res.json().catch(() => null);
+  if (res.status === 403 && data?.error === "project_inactive") return { claimed: false, reason: "project_inactive" };
+  if (!res.ok) return { claimed: false, reason: `http_${res.status}`, failure: { status: res.status, reason: `control_plane_http_${res.status}` } };
+  return (data ?? { claimed: false, reason: "invalid_response", failure: { status: res.status, reason: "invalid_response" } }) as ReviewJobClaim;
 }
 
 export async function renewLease(lease: { runId: string; leaseToken: string; leaseEpoch: number }): Promise<{ owned: boolean; reason?: string; leaseTtlMs?: number }> {
@@ -705,8 +773,10 @@ export async function finalizeReviewRun(report: {
   runId: string;
   leaseToken: string;
   leaseEpoch: number;
-  status: "success" | "failed" | "interrupted" | "superseded";
+  status: "success" | "failed" | "interrupted" | "superseded" | "retry_wait";
   failureClass?: "transient" | "permanent" | null;
+  /** retry_wait only — earliest time the next AI attempt may run (ISO-8601). */
+  retryNotBefore?: string | null;
   verdict?: string | null;
   findings?: number | null;
   durationMs?: number | null;
@@ -753,10 +823,9 @@ export async function saveReviewCheckpoints(payload: {
   /** Critical events committed in the SAME transaction as the checkpoints
    *  (e.g. batch_completed) — atomic by construction (V5.2 §5). */
   events?: Array<Record<string, unknown>>;
-  /** Per-(batch, phase) AI attempt outcome ledger updates (V5.2 §4). */
-  attemptLedger?: Array<{ batchIndex: number; phase: "review" | "integration"; outcome: "unknown" | "completed" | "failed" | "rejected" | "confirmed"; errorClass?: string }>;
-  /** Record JSON contract rejections against the per-(batch,phase) ledger. */
-  jsonRejections?: Array<{ batchIndex: number; phase: "review" | "integration"; errorClass?: string }>;
+  /** AI attempts whose results are in this write — marked `checkpointed`
+   *  atomically so their saved responses are never re-used or re-billed. */
+  attemptCheckpointed?: string[];
   plan?: { groups: unknown; batchFileIds: unknown; source: string; provider?: string | null; model?: string | null } | null;
 }): Promise<{ ok: boolean; stale?: boolean }> {
   const url = cpUrl("/api/ingest/review-checkpoints");
@@ -778,8 +847,6 @@ export async function loadReviewCheckpoints(query: {
   configHash: string;
 }): Promise<{
   batches: Array<{ checkpointType: "batch" | "integration"; batchIndex: number; batchCount: number; payload: Record<string, unknown>; provider?: string | null; model?: string | null; usage?: Record<string, unknown> | null }>;
-  jsonAttempts?: Array<{ batchIndex: number; phase: string; attempts: number }>;
-  aiAttempts?: Array<{ batchIndex: number; phase: string; lastOutcome: string | null }>;
   plan: { groups: unknown; batchFileIds: unknown; source: string } | null;
 } | null> {
   const url = cpUrl("/api/ingest/review-checkpoints");
@@ -876,4 +943,57 @@ export async function sendReviewAlert(message: string, detail: Record<string, un
   } catch {
     // Alerts are best-effort by definition.
   }
+}
+
+// ── PR title operation (V6): generated and applied at most once per PR ─────
+
+export type TitleBeginResult =
+  | {
+      proceed: true;
+      titleOperationId: string;
+      claimToken: string;
+      resume: "generate" | "apply";
+      generatedTitle: string | null;
+      originalTitle: string | null;
+    }
+  | { proceed: false; reason: string; state?: string; nextRetryAt?: string | null };
+
+/** Ask the Control Plane for the right to generate/apply the PR title. The
+ *  run must already be `success`. Returns proceed:false when the title was
+ *  already handled (applied/skipped/failed) — the title is never regenerated. */
+export async function beginTitleOperation(input: {
+  runId: string;
+  provider: ReviewJobProvider;
+  repositoryId: string;
+  prNumber: number;
+  currentTitle?: string | null;
+}): Promise<TitleBeginResult> {
+  const { status, data } = await cpPostJson("/api/ingest/pr-title/begin", input, 10_000);
+  if (status !== 200 || !data || typeof data.proceed !== "boolean") {
+    throw new Error(`pr-title/begin failed: ${status}`);
+  }
+  return data as TitleBeginResult;
+}
+
+/** Persist the generated title BEFORE the provider PATCH so an apply failure
+ *  never triggers a second AI generation. */
+export async function recordGeneratedTitle(input: {
+  titleOperationId: string;
+  claimToken: string;
+  title: string;
+  attemptId?: string | null;
+}): Promise<boolean> {
+  const { status } = await cpPostJson("/api/ingest/pr-title/generated", input, 10_000);
+  return status === 200;
+}
+
+export async function recordTitleOutcome(input: {
+  titleOperationId: string;
+  claimToken: string;
+  outcome: "applied" | "skipped_user_modified" | "skipped_unchanged" | "apply_failed";
+  error?: string | null;
+  retryable?: boolean;
+}): Promise<{ recorded: boolean; state?: string; nextRetryAt?: string | null }> {
+  const { status, data } = await cpPostJson("/api/ingest/pr-title/outcome", input, 10_000);
+  return status === 200 ? { recorded: true, state: data?.state, nextRetryAt: data?.nextRetryAt ?? null } : { recorded: false };
 }

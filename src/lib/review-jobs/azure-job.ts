@@ -16,6 +16,7 @@ import {
 } from "../branding.ts";
 import { fingerprintOf } from "../reviewer-core/review-runner.ts";
 import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner.ts";
+import type { TitleProviderOps } from "./title-operation.ts";
 
 const API_VERSION = "7.1-preview.1";
 
@@ -124,47 +125,37 @@ export function createAzureAdapter(spec: ReviewJobSpec): ProviderReviewAdapter {
     return (created as any)?.id;
   }
 
-  /** Auto-title on created events — thinking budget fixed (V5.1 §أ/1). */
-  async function autoTitle(): Promise<void> {
-    const iterations = await ado(`${repoUrl()}/pullRequests/${prId}/iterations?api-version=${API_VERSION}`);
-    const latest = (iterations as any)?.value?.at(-1);
-    if (!latest) return;
-    const changes = await ado(`${repoUrl()}/pullRequests/${prId}/iterations/${latest.id}/changes?api-version=${API_VERSION}`);
-    const files = ((changes as any)?.changeEntries || [])
-      .map((c: any) => c.item?.path)
-      .filter(Boolean)
-      .slice(0, 60);
-    if (!files.length) return;
-    const prompt = `Based on these changed files: ${files.join(", ")}\n\nGenerate a concise PR title following conventional commits format.\n\nRules:\n- Use one of these prefixes: feat | fix | style | i18n | test | chore | docs | ci | refactor | perf | build\n- Maximum 10 words.\n- Be specific about what changed.\n- Output ONLY the title. No quotes. No markdown.`;
-    const { withGeminiModel } = await import("../reviewer-core/gemini-model");
-    const data = await withGeminiModel(async (model) => {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${process.env.GEMINI_API_KEY}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
-            // Thinking tokens count toward maxOutputTokens — 4096 with
-            // MINIMAL thinking keeps the short title from being truncated.
-            generationConfig: { temperature: 0.2, maxOutputTokens: 4096, ...(model.toLowerCase().startsWith("gemini-4") ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}) },
-          }),
-        }
-      );
-      if (!res.ok) throw Object.assign(new Error(`Gemini title ${res.status}`), { status: res.status });
-      return res.json();
-    });
-    const raw = String((data as any)?.candidates?.[0]?.content?.parts?.[0]?.text || "").replace(/["`\n]/g, "").trim();
-    if (!/^(feat|fix|style|i18n|test|chore|docs|ci|refactor|perf|build):\s.+/.test(raw)) return;
-    const pr = await ado(`${repoUrl()}/pullRequests/${prId}?api-version=${API_VERSION}`);
-    if ((pr as any)?.title && (pr as any).title !== raw) {
+  /** Provider side of the once-per-PR title operation (see title-operation.ts).
+   *  Generation itself is NOT done here any more — it used to run on every
+   *  `created` execution (including retries/resumes) and spent a Gemini
+   *  request each time. */
+  const titleOps: TitleProviderOps = {
+    async fetchCurrentTitle() {
+      await ensureCredentials();
+      const pr = await ado(`${repoUrl()}/pullRequests/${prId}?api-version=${API_VERSION}`);
+      const title = (pr as any)?.title;
+      return typeof title === "string" ? title : null;
+    },
+    async listChangedFiles() {
+      await ensureCredentials();
+      const iterations = await ado(`${repoUrl()}/pullRequests/${prId}/iterations?api-version=${API_VERSION}`);
+      const latest = (iterations as any)?.value?.at(-1);
+      if (!latest) return [];
+      const changes = await ado(`${repoUrl()}/pullRequests/${prId}/iterations/${latest.id}/changes?api-version=${API_VERSION}`);
+      return ((changes as any)?.changeEntries || [])
+        .map((c: any) => c.item?.path)
+        .filter((path: unknown): path is string => typeof path === "string" && path.length > 0)
+        .slice(0, 60);
+    },
+    async applyTitle(title: string) {
+      await ensureCredentials();
       await ado(`${repoUrl()}/pullRequests/${prId}?api-version=${API_VERSION}`, {
         method: "PATCH",
-        body: JSON.stringify({ title: raw }),
+        body: JSON.stringify({ title }),
       });
-      console.info(`[azure-job] PR title updated to: "${raw}"`);
-    }
-  }
+      console.info(`[azure-job] PR title updated to: "${title}"`);
+    },
+  };
 
   async function cleanupOldBotThreads(): Promise<void> {
     const threads = await listPrThreads();
@@ -207,15 +198,9 @@ export function createAzureAdapter(spec: ReviewJobSpec): ProviderReviewAdapter {
       }
     },
 
-    /** The full diff builder from the azure-webhook route (moved verbatim),
-     *  prefixed by the auto-title step for created events. */
+    /** The full diff builder from the azure-webhook route (moved verbatim). */
     async buildDiff({ headSha: headOverride, baseSha: baseOverride }) {
       await ensureCredentials();
-      if (spec.eventType.endsWith("created") && process.env.AI_REVIEW_AUTO_UPDATE_TITLE !== "0") {
-        try { await autoTitle(); } catch (e: any) {
-          console.warn(`[azure-job] title generation failed: ${e.message}`);
-        }
-      }
       const iterations = await ado(`${repoUrl()}/pullRequests/${prId}/iterations?api-version=${API_VERSION}`);
       const iters = (iterations as any)?.value || [];
       const latest = iters[iters.length - 1];
@@ -403,6 +388,7 @@ export function createAzureAdapter(spec: ReviewJobSpec): ProviderReviewAdapter {
     },
 
     renderComment,
+    title: process.env.AI_REVIEW_AUTO_UPDATE_TITLE === "0" ? undefined : titleOps,
   };
 }
 

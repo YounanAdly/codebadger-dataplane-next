@@ -1,21 +1,14 @@
+// tests/provider-errors.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fetchWithRetries } from "../src/lib/reviewer-core/provider-request.ts";
 import { allProvidersFailed, localReviewFailure } from "../src/lib/reviewer-core/provider-errors.ts";
+import { classifyHttpFailure } from "../src/lib/reviewer-core/ai-errors.ts";
 
-test("exhausted Gemini high-demand retries produce a safe, retryable local-review error", async () => {
-  let calls = 0;
+test("a classified high-demand failure produces a safe, retryable local-review error", () => {
   const privateDetail = "private-provider-response-with-source-code";
-  let failure: unknown;
-  try {
-    await fetchWithRetries("gemini", async () => {
-      calls++;
-      return Response.json({ error: { code: 503, message: privateDetail } }, { status: 503 });
-    }, { wait: async () => {} });
-  } catch (error) { failure = error; }
-  assert.equal(calls, 6);
-  assert.ok(failure instanceof Error && "status" in failure);
-  const combined = allProvidersFailed([{ provider: "gemini", message: failure.message, status: failure.status as number }]);
+  const info = classifyHttpFailure("gemini", 503, JSON.stringify({ error: { code: 503, message: privateDetail } }), { get: () => null });
+  assert.equal(info.retryable, true);
+  const combined = allProvidersFailed([{ provider: "gemini", message: info.detail ?? info.errorClass, status: 503 }]);
   const response = localReviewFailure(combined);
   assert.equal(response.status, 503);
   assert.equal(response.body.errorCode, "AI_PROVIDER_UNAVAILABLE");

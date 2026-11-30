@@ -204,9 +204,10 @@ export async function POST(req: NextRequest) {
   }
 
   // Ack fast; return the review Promise so Next/Vercel waitUntil tracks it.
+  const invocationStartedAt = Date.now();
   after(async () => {
     try {
-      const outcome = await runReviewJob({ spec, adapter: createAzureAdapter(spec), runId });
+      const outcome = await runReviewJob({ spec, adapter: createAzureAdapter(spec), runId, invocationStartedAt });
       console.info(`[azure-webhook] job settled runId=${runId} provider=${spec.provider} pr=${prId} status=${outcome.status}${outcome.reason ? ` reason=${outcome.reason}` : ""}`);
     } catch (error) {
       const errorName = error instanceof Error ? error.name : "UnknownError";

@@ -44,10 +44,10 @@ test("rejection: array root / scalar root / findings as string are rejected", ()
   assert.equal(normalizeAiReviewShape({ summary: "s", verdict: "approve", findings: "nope" }), null);
 });
 
-test("generationConfigFor: planning gets 8192 + MINIMAL thinking on gemini-4", () => {
+test("generationConfigFor: planning gets 8192 + the lowest SUPPORTED thinking level on gemini-4 (MINIMAL is rejected by Gemini 4)", () => {
   const config = generationConfigFor("gemini-4-hydrogen", "planning") as Record<string, any>;
   assert.equal(config.maxOutputTokens, 8192);
-  assert.equal(config.thinkingConfig.thinkingLevel, "MINIMAL");
+  assert.equal(config.thinkingConfig.thinkingLevel, "LOW");
   assert.equal(config.responseMimeType, "application/json");
 });
 

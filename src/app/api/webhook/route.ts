@@ -95,10 +95,11 @@ async function enqueueReviewJob(
     void sendReviewAlert(`Durable enqueue failed for ${context.prLabel}`, { provider: spec.provider, error: message.slice(0, 300) });
     return NextResponse.json({ error: "Job registration unavailable — redeliver", detail: message.slice(0, 300) }, { status: 503 });
   }
+  const invocationStartedAt = Date.now();
   after(async () => {
     try {
       const adapter = spec.provider === "GITHUB" ? createGithubAdapter(spec) : createGitLabAdapter(spec);
-      const outcome = await runReviewJob({ spec, adapter, runId });
+      const outcome = await runReviewJob({ spec, adapter, runId, invocationStartedAt });
       console.info(`[${context.source}] job settled runId=${runId} ${context.prLabel}: ${outcome.status}${outcome.reason ? ` reason=${outcome.reason}` : ""}`);
     } catch (error) {
       const errorName = error instanceof Error ? error.name : "UnknownError";

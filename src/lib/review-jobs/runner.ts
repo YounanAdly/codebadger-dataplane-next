@@ -15,6 +15,8 @@
 import { createHash } from "node:crypto";
 import { buildReviewMarker, computeRevisionFingerprint, InterruptedError, LeaseLostError, type ReviewRunHooks, type ReviewEvent } from "../reviewer-core/review-checkpoints.ts";
 import { executeReview, type ReviewResult } from "../reviewer-core/ai-review.ts";
+import { AiOperationDeferred, AiOperationFailed, AiPersistenceError } from "../reviewer-core/ai-errors.ts";
+import { createControlPlaneAiStore } from "../reviewer-core/ai-store.ts";
 import type { ProjectRuleFile } from "../reviewer-core/project-rules.ts";
 import { diffStats, telemetryFindings } from "../review-telemetry.ts";
 import {
@@ -34,17 +36,19 @@ import {
   type CanonicalIdentityPayload,
   type ReviewJobProvider,
 } from "../control-plane.ts";
+import { runTitleAfterSuccess, type TitleProviderOps } from "./title-operation.ts";
 
 const RENEW_INTERVAL_MS = numEnv("REVIEW_LEASE_RENEW_INTERVAL_MS", 45_000);
 const PUBLISH_INTENT_TTL_MS = numEnv("PUBLISH_INTENT_TTL_MS", 120_000);
 const RECONCILE_RECHECK_DELAY_MS = numEnv("RECONCILE_RECHECK_DELAY_MS", 20_000);
 const RECONCILE_MAX_ROUNDS = numEnv("RECONCILE_MAX_ROUNDS", 3);
-const JSON_RETRY_MAX = numEnv("REVIEW_JSON_RETRY_MAX", 3);
 
 /**
- * Soft time budget for one review run. Default 240s = Hobby-safe: it fires
- * the InterruptedError BEFORE the hard 300s Function limit, leaving ~60s for
- * diff/publish/finalize tails. On Pro/dedicated (maxDuration 800) set
+ * Soft time budget for one INVOCATION (measured from when the Function
+ * started, not from when the review began). Default 240s = Hobby-safe: AI
+ * attempts are not started without a minimum window left and are cut at this
+ * deadline, leaving ~60s for diff/publish/finalize tails before the hard
+ * 300s Function limit. On Pro/dedicated (maxDuration 800) set
  * REVIEW_TIME_BUDGET_MS=740000 via env for the full window.
  */
 export function timeBudgetMs(): number {
@@ -86,6 +90,8 @@ export interface ProviderReviewAdapter {
   findPublishedMarker(marker: string): Promise<{ found: boolean; ref?: Record<string, unknown> }>;
   /** Verdict/severity accounting is provider-agnostic; rendering hook. */
   renderComment(f: any): string;
+  /** Optional once-per-PR title operation support (Azure DevOps). */
+  title?: TitleProviderOps;
 }
 
 export interface ReviewJobContext {
@@ -96,6 +102,9 @@ export interface ReviewJobContext {
   /** Lease already issued by claim-next (cron path) — the runner's claim is
    *  then an idempotent re-claim that attaches the canonical identity. */
   initialLease?: { runId: string; leaseToken: string; leaseEpoch: number };
+  /** Epoch ms when the hosting invocation started (the webhook/cron request),
+   *  so the soft deadline accounts for time spent before the runner began. */
+  invocationStartedAt?: number;
 }
 
 function canonicalExternalEventId(spec: ReviewJobSpec, revisionFingerprint: string, configHash: string): string {
@@ -106,13 +115,14 @@ function canonicalExternalEventId(spec: ReviewJobSpec, revisionFingerprint: stri
 }
 
 export interface ReviewJobOutcome {
-  status: "success" | "failed" | "interrupted" | "superseded" | "skipped";
+  status: "success" | "failed" | "interrupted" | "superseded" | "skipped" | "retry_wait";
   reason?: string;
 }
 
 export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutcome> {
   const { spec, adapter } = ctx;
   const startedAt = Date.now();
+  const deadlineAt = (ctx.invocationStartedAt ?? startedAt) + timeBudgetMs();
 
   // ── V5.2 §6: claim FIRST — the worker owns a valid lease before ANY early
   //    stage (job_claimed, diff building, rules, identity) is recorded. ──
@@ -183,8 +193,6 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
   };
   let batchesCompleted = 0;
   let batchesTotal = 0;
-  const jsonAttempts = new Map<string, number>();
-  const attemptOutcome = new Map<string, string>();
 
   try {
     // ── Durable claim + recovery record ──
@@ -290,9 +298,16 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
       // ── Review with checkpoint hooks ──
     const fakePr = await adapter.fetchPrMetadata();
     const hooks: ReviewRunHooks = {
-      identity: { revisionFingerprint },
+      identity: { revisionFingerprint, repositoryId: spec.repositoryId, prNumber: spec.prNumber },
       externalAbort: leaseAbort.signal,
-      timeBudgetMs: timeBudgetMs(),
+      // Durable AI execution: every provider request is counted, saved and
+      // retried (durably) by the Control Plane; attempts are deadline-aware.
+      ai: lease
+        ? {
+            store: createControlPlaneAiStore(() => (lease ? { kind: "run", runId: lease.runId, leaseToken: lease.leaseToken, leaseEpoch: lease.leaseEpoch } : null)),
+            deadlineAt,
+          }
+        : undefined,
       onEvent: (event: ReviewEvent) => {
         sink.event(event);
         if (["batch_completed", "batch_failed", "plan_saved", "plan_restored", "run_started", "integration_completed", "batch_restored"].includes(event.event)) {
@@ -304,63 +319,6 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         if (!lease) return;
         await appendCriticalReviewEvent(lease, event as Record<string, unknown>, `${lease.runId}:${key}`);
       },
-      attemptOutcome: (batchIndex, phase) => (attemptOutcome.get(`${phase}:${batchIndex}`) as any) ?? "none",
-      recordAiAttemptOutcome: async (batchIndex, phase, outcome, errorClass) => {
-        if (!lease) return;
-        let saved: { ok: boolean; stale?: boolean };
-        try {
-          saved = await saveReviewCheckpoints({
-            runId: lease.runId,
-            leaseToken: lease.leaseToken,
-            leaseEpoch: lease.leaseEpoch,
-            revisionFingerprint,
-            configHash,
-            checkpoints: [],
-            attemptLedger: [{ batchIndex, phase, outcome, errorClass }],
-          });
-        } catch {
-          throw new InterruptedError("AI attempt outcome persistence failed", phase, batchIndex);
-        }
-        if (saved.stale) {
-          leaseOwned = false;
-          leaseAbort.abort(new LeaseLostError("ai_attempt_outcome_rejected"));
-          throw new InterruptedError("AI attempt outcome persistence rejected", phase, batchIndex);
-        }
-        if (!saved.ok) {
-          throw new InterruptedError("AI attempt outcome persistence failed", phase, batchIndex);
-        }
-        attemptOutcome.set(`${phase}:${batchIndex}`, outcome);
-      },
-      onJsonRejected: async (batchIndex, phase, errorClass) => {
-        jsonAttempts.set(`${phase}:${batchIndex}`, (jsonAttempts.get(`${phase}:${batchIndex}`) ?? 0) + 1);
-        attemptOutcome.set(`${phase}:${batchIndex}`, "rejected");
-        if (lease) {
-          let saved: { ok: boolean; stale?: boolean };
-          try {
-            saved = await saveReviewCheckpoints({
-              runId: lease.runId,
-              leaseToken: lease.leaseToken,
-              leaseEpoch: lease.leaseEpoch,
-              revisionFingerprint,
-              configHash,
-              checkpoints: [],
-              attemptLedger: [{ batchIndex, phase, outcome: "rejected", errorClass }],
-              jsonRejections: [{ batchIndex, phase, errorClass }],
-            });
-          } catch {
-            throw new InterruptedError("JSON rejection persistence failed", phase, batchIndex);
-          }
-          if (saved.stale) {
-            leaseOwned = false;
-            leaseAbort.abort(new LeaseLostError("rejection_ledger_rejected"));
-            throw new InterruptedError("JSON rejection persistence rejected", phase, batchIndex);
-          }
-          if (!saved.ok) {
-            throw new InterruptedError("JSON rejection persistence failed", phase, batchIndex);
-          }
-        }
-      },
-      jsonAttempts: (batchIndex, phase) => jsonAttempts.get(`${phase}:${batchIndex}`) ?? 0,
       loadResumeState: async (identity) => {
         const loaded = await loadReviewCheckpoints({
           repositoryId: spec.repositoryId,
@@ -368,14 +326,11 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
           revisionFingerprint: identity.revisionFingerprint,
           configHash: identity.configHash,
         }).catch(() => null);
-        if (!loaded) return null;
-        // Seed the JSON contract attempt ledger (cross-run budget) and the
-        // AI-attempt outcome map (uncertainty gate, V5.2 §3).
-        for (const row of loaded.jsonAttempts ?? []) {
-          jsonAttempts.set(`${row.phase}:${row.batchIndex}`, row.attempts);
-        }
-        for (const row of loaded.aiAttempts ?? []) {
-          attemptOutcome.set(`${row.phase}:${row.batchIndex}`, row.lastOutcome ?? "none");
+        if (!loaded) {
+          // Never continue blind: without the checkpoints every completed
+          // batch would be paid for again. Interrupt; cron resumes later.
+          if (lease) throw new InterruptedError("checkpoint load failed — not resuming without saved progress", "resume");
+          return null;
         }
         return {
           plan: loaded.plan
@@ -407,6 +362,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
           configHash: identity.configHash,
           checkpoints: [],
           plan: { groups: plan.groups, batchFileIds: plan.batchFileIds, source: plan.source, provider: spec.provider },
+          ...(plan.attemptId ? { attemptCheckpointed: [plan.attemptId] } : {}),
         });
         if (saved.stale) {
           leaseOwned = false;
@@ -444,26 +400,14 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
             provider: batch.provider ?? spec.provider,
             findings: Array.isArray(batch.payload.findings) ? batch.payload.findings.length : null,
             idempotencyKey: `${batch.checkpointType}:${batch.batchIndex}:completed`,
-          }, {
-            event: "ai_attempt_completed",
-            stage: "ai_attempt",
-            state: "completed",
-            phase: batch.checkpointType === "integration" ? "integration" : "review",
-            batchIndex: batch.checkpointType === "integration" ? 0 : batch.batchIndex,
-            batchCount: batch.batchCount,
-            provider: batch.provider ?? spec.provider,
-            model: batch.model ?? null,
-            attempt: 1,
-            idempotencyKey: `ai:${batch.checkpointType === "integration" ? "integration" : "review"}:${batch.checkpointType === "integration" ? 0 : batch.batchIndex}:1:outcome`,
           }],
-          attemptLedger: [{
-            batchIndex: batch.checkpointType === "integration" ? 0 : batch.batchIndex,
-            phase: batch.checkpointType === "integration" ? "integration" : "review",
-            outcome: "completed",
-          }],
+          // The AI attempt that produced this result is marked `checkpointed`
+          // in the SAME transaction (its saved response is then consumed).
+          ...(batch.attemptId ? { attemptCheckpointed: [batch.attemptId] } : {}),
         });
-        let saved = await persist();
-        if (!saved.ok && !saved.stale) saved = await persist(); // one bounded retry
+        const settle = (): Promise<{ ok: boolean; stale?: boolean }> => persist().catch(() => ({ ok: false }));
+        let saved = await settle();
+        if (!saved.ok && !saved.stale) saved = await settle(); // one bounded retry
         if (saved.stale) {
           leaseOwned = false;
           leaseAbort.abort(new LeaseLostError("checkpoint_write_rejected"));
@@ -495,6 +439,37 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
       });
     } catch (error) {
       if (error instanceof LeaseLostError) throw error;
+      if (error instanceof AiOperationDeferred) {
+        // A retryable AI failure: the Control Plane already counted the
+        // attempt and scheduled the next one. Park the run durably — cron
+        // resumes it when `retryNotBefore` has passed. Nothing sleeps here.
+        await finalize(lease, "retry_wait", {
+          retryNotBefore: error.nextRetryAt,
+          failedPhase: error.phase.slice(0, 50),
+          errorMsg: `AI ${error.phase}${error.batchIndex ? ` batch ${error.batchIndex}` : ""} failed (${error.errorClass ?? "retryable"}); next attempt not before ${error.nextRetryAt}`,
+          batchesCompleted, batchesTotal,
+        });
+        return { status: "retry_wait", reason: error.phase };
+      }
+      if (error instanceof AiOperationFailed) {
+        // Permanent error or the 6-attempt budget is spent: final until the
+        // user explicitly resumes (which opens a new retry cycle).
+        await finalize(lease, "failed", {
+          failureClass: error.permanent ? "permanent" : "transient",
+          failedPhase: error.phase.slice(0, 50),
+          errorMsg: error.message.slice(0, 2000),
+          batchesCompleted, batchesTotal,
+        });
+        return { status: "failed", reason: `${error.reason}:${error.errorClass}`.slice(0, 200) };
+      }
+      if (error instanceof AiPersistenceError) {
+        await finalize(lease, "interrupted", {
+          failedPhase: "ai_persistence",
+          errorMsg: error.message.slice(0, 2000),
+          batchesCompleted, batchesTotal,
+        });
+        return { status: "interrupted", reason: "ai_persistence" };
+      }
       if (error instanceof InterruptedError) {
         await finalize(lease, "interrupted", {
           failedPhase: error.phase.slice(0, 50),
@@ -503,14 +478,9 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         });
         return { status: "interrupted", reason: error.phase };
       }
-      // JSON contract exhaustion escalates to permanent (approved decision):
-      // the ledger counts ALL generations for the failing (batch, phase),
-      // seeded from the control plane and incremented live on each rejection.
       const message = String((error as Error).message || error);
-      const jsonContractFailure = message.includes("did not contain the required review JSON");
-      const exhausted = [...jsonAttempts.values()].some((attempts) => attempts >= JSON_RETRY_MAX);
       await finalize(lease, "failed", {
-        failureClass: jsonContractFailure && exhausted ? "permanent" : "transient",
+        failureClass: message.includes("review limit") ? "permanent" : "transient",
         failedPhase: "review",
         errorMsg: message.slice(0, 2000),
         batchesCompleted, batchesTotal,
@@ -643,9 +613,10 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
 
   async function finalize(
     leaseRef: { runId: string; leaseToken: string; leaseEpoch: number } | null,
-    status: "success" | "failed" | "interrupted" | "superseded",
+    status: "success" | "failed" | "interrupted" | "superseded" | "retry_wait",
     extra: {
       failureClass?: "transient" | "permanent";
+      retryNotBefore?: string;
       verdict?: string;
       findings?: number;
       errorMsg?: string;
@@ -654,24 +625,30 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
       batchesTotal?: number;
       publishedAt?: string;
     } = {}
-  ): Promise<void> {
-    if (!leaseRef) return;
-    await finalizeReviewRun({
-      runId: leaseRef.runId,
-      leaseToken: leaseRef.leaseToken,
-      leaseEpoch: leaseRef.leaseEpoch,
-      status,
-      failureClass: extra.failureClass ?? null,
-      verdict: extra.verdict ?? null,
-      findings: extra.findings ?? null,
-      durationMs: Date.now() - startedAt,
-      errorMsg: extra.errorMsg ?? null,
-      failedPhase: extra.failedPhase ?? null,
-      batchesTotal: extra.batchesTotal ?? batchesTotal ?? null,
-      batchesCompleted: extra.batchesCompleted ?? batchesCompleted ?? null,
-    }).catch((error) => {
+  ): Promise<boolean> {
+    if (!leaseRef) return false;
+    try {
+      const acknowledged = await finalizeReviewRun({
+        runId: leaseRef.runId,
+        leaseToken: leaseRef.leaseToken,
+        leaseEpoch: leaseRef.leaseEpoch,
+        status,
+        failureClass: extra.failureClass ?? null,
+        retryNotBefore: extra.retryNotBefore ?? null,
+        verdict: extra.verdict ?? null,
+        findings: extra.findings ?? null,
+        durationMs: Date.now() - startedAt,
+        errorMsg: extra.errorMsg ?? null,
+        failedPhase: extra.failedPhase ?? null,
+        batchesTotal: extra.batchesTotal ?? batchesTotal ?? null,
+        batchesCompleted: extra.batchesCompleted ?? batchesCompleted ?? null,
+        publishedAt: extra.publishedAt ?? null,
+      });
+      return acknowledged !== null && acknowledged.finalized !== false;
+    } catch (error) {
       console.error(`[review-job] finalize failed:`, error instanceof Error ? error.message : error);
-    });
+      return false;
+    }
   }
 
   /** Reconciliation for THIS run's uncertain publish — §V5.1 protocol. */
@@ -709,7 +686,13 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
     return "absent";
   }
 
-  /** Structured report → finalize(success) — the single success exit. */
+  /**
+   * The single success exit. Order matters (V6): publish-confirm (already
+   * done by the caller) → finalize(success) → structured report → title.
+   * Finalizing BEFORE the report removes the old race where the report route
+   * flipped the run to `success` under the worker and made the worker's own
+   * finalize conflict; the report is best-effort telemetry afterwards.
+   */
   async function finishSuccess(
     leaseRef: { runId: string; leaseToken: string; leaseEpoch: number } | null,
     result: ReviewResult,
@@ -718,6 +701,21 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
     publishRef?: Record<string, unknown>,
     identityForReport?: { revisionFingerprint: string; configHash: string; diff: string }
   ): Promise<ReviewJobOutcome> {
+    const finalized = await finalize(leaseRef, "success", {
+      verdict: result.verdict,
+      findings: result.allFindings.length,
+      publishedAt: new Date().toISOString(),
+    });
+    if (leaseRef && !finalized) {
+      // The review IS published, but the success was not durably recorded.
+      // Leave the run resumable: cron re-claims it, publish-intent reports
+      // `already_published`, and the idempotent finalize completes it.
+      return { status: "interrupted", reason: "finalize_not_acknowledged" };
+    }
+    // The lease is released — stop renewing it so a late renewal rejection
+    // cannot abort the title operation below.
+    if (renewTimer) clearInterval(renewTimer);
+
     const authorFromPayload = (spec.jobPayload?.authorDisplayName as string) || "unknown";
     try {
       const { reportStructuredReview } = await import("../control-plane.ts");
@@ -744,11 +742,18 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
     } catch (reportError) {
       console.warn(`[review-job] structured report failed:`, reportError instanceof Error ? reportError.message : reportError);
     }
-    await finalize(leaseRef, "success", {
-      verdict: result.verdict,
-      findings: result.allFindings.length,
-      publishedAt: new Date().toISOString(),
-    });
+
+    // Once-per-PR AI title (never part of the review outcome).
+    if (leaseRef && adapter.title) {
+      await runTitleAfterSuccess({
+        provider: spec.provider,
+        repositoryId: spec.repositoryId,
+        prNumber: spec.prNumber,
+        runId: leaseRef.runId,
+        ops: adapter.title,
+        deadlineAt,
+      });
+    }
     return { status: "success" };
   }
 }
