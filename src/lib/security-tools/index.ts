@@ -4,7 +4,8 @@ export { runProcess, assertExecutable, UnsafeCommandError } from "./process-runn
 export { discoverTool, resolveToolBinary, probeVersion, toAvailability, trivyDatabasePresent, osvDatabasePresent, TOOL_CACHE_DIRNAME } from "./tool-discovery.ts";
 export { TOOL_DESCRIPTORS, TOOL_IDS, descriptorFor, toolsForProfile, runsHistoryScan, profileRequestsAi, TOOL_VERSION_PROBES } from "./registry.ts";
 export { correlateFindings, summarizeFindings } from "./finding-correlator.ts";
-export { LocalJournal, readJournal, checkResumeCompatibility, defaultJournalRoot, newRunId } from "./local-journal.ts";
+export { LocalJournal, readJournal, readStages, checkResumeCompatibility, defaultJournalRoot, newRunId } from "./local-journal.ts";
+export type { StageRecord } from "./local-journal.ts";
 export { snapshotResources, planConcurrency } from "./resource-manager.ts";
 export { runLocalScan } from "./orchestrator.ts";
 export type { ScanOptions } from "./orchestrator.ts";

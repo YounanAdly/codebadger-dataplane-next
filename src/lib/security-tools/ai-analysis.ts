@@ -22,6 +22,7 @@ import { DEFAULT_GEMINI_MODEL } from "../reviewer-core/gemini-model.ts";
 import { sendProviderRequest } from "../reviewer-core/provider-transport.ts";
 import { buildFinding, toRelativePath } from "./normalize.ts";
 import type { NormalizedFinding } from "./types.ts";
+import type { StageRecord } from "./local-journal.ts";
 import {
   buildRepositoryContextIndex,
   planContextBatches,
@@ -43,7 +44,7 @@ export type AiTransport = (request: AiTransportRequest) => Promise<string>;
 export interface AiStageResult {
   id: string;
   stage: AiStage;
-  status: "completed" | "failed" | "skipped";
+  status: "completed" | "failed" | "skipped" | "pending" | "running" | "unknown";
   findings: number;
   error: string | null;
   files: string[];
@@ -64,6 +65,16 @@ export interface AiAnalysisOptions {
   transport?: AiTransport;
   maxBatches?: number;
   onProgress?: (message: string) => void;
+  /** Stage ids already completed and safe to reuse (resume). */
+  resumeStageIds?: Iterable<string>;
+  /** Persist a stage record at each status transition. */
+  persistStage?: (stage: StageRecord) => void;
+  onStagePersist?: (stage: StageRecord) => void;
+  stageRecorder?: (stage: StageRecord) => void;
+  /** Compatibility inputs recorded into each stage record. */
+  commitSha?: string | null;
+  profile?: string | null;
+  configHash?: string | null;
 }
 
 export interface AiAnalysisResult {
@@ -261,6 +272,54 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const index = buildRepositoryContextIndex(options.targetDir);
   const batches = planContextBatches(index, { maxBatches: options.maxBatches ?? 12 });
   const progress = options.onProgress ?? (() => {});
+  const resumed = new Set(options.resumeStageIds ?? []);
+  let stopAll = false;
+  const persistStage = options.persistStage ?? options.onStagePersist ?? options.stageRecorder;
+  const makeStageRecord = (input: {
+    id: string;
+    type: string;
+    status: StageRecord["status"];
+    files: string[];
+    findings: NormalizedFinding[];
+    startedAt: string | null;
+    completedAt: string | null;
+    error: string | null;
+    errorClass: string | null;
+  }): StageRecord => ({
+    id: input.id,
+    type: input.type,
+    status: input.status,
+    model,
+    files: input.files,
+    findings: input.findings,
+    startedAt: input.startedAt,
+    completedAt: input.completedAt,
+    error: input.error,
+    errorClass: input.errorClass,
+    runId: null,
+    targetDir: options.targetDir,
+    commitSha: options.commitSha ?? null,
+    profile: options.profile ?? null,
+    configHash: options.configHash ?? null,
+  });
+  const classifyError = (error: unknown): { status: "failed" | "unknown"; errorClass: string | null; message: string; stop: boolean } => {
+    const message = error instanceof Error ? error.message : String(error);
+    const info = (error as { info?: { errorClass?: string; httpStatus?: number } })?.info;
+    const errorClass = info?.errorClass ?? null;
+    if (errorClass === "quota_daily_exhausted" || errorClass === "quota_unallocated" || errorClass === "quota_exhausted") {
+      return { status: "failed", errorClass, message, stop: true };
+    }
+    if (errorClass && /timeout|network|stream/i.test(errorClass)) {
+      return { status: "unknown", errorClass, message, stop: true };
+    }
+    if (/timeout/i.test(message)) {
+      return { status: "unknown", errorClass: "provider_request_timeout", message, stop: true };
+    }
+    if (/GEMINI_API_KEY|unauthorized|401|403/i.test(message)) {
+      return { status: "failed", errorClass, message, stop: true };
+    }
+    return { status: "failed", errorClass, message, stop: false };
+  };
 
   const recordTransmission = (files: string[]) => {
     for (const file of files) {
@@ -272,28 +331,41 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   // ── Stage A/B: architecture ───────────────────────────────────────────────
   progress(`architecture analysis over ${index.totals.scanned} indexed file(s)`);
   const architectureFiles: string[] = [];
-  try {
-    const text = await transport({ system: SYSTEM_PROMPT, user: architecturePrompt(index), stage: "architecture" });
-    const parsed = parseJsonObject(text);
-    if (parsed) {
-      result.architecture = {
-        summary: String(parsed.summary ?? "").slice(0, 2000),
-        trustBoundaries: Array.isArray(parsed.trustBoundaries) ? parsed.trustBoundaries.map(String).slice(0, 20) : [],
-        sensitiveOperations: Array.isArray(parsed.sensitiveOperations) ? parsed.sensitiveOperations.map(String).slice(0, 20) : [],
-      };
-      result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
-    } else {
-      result.stages.push({ id: "ai:architecture", stage: "architecture", status: "failed", findings: 0, error: "response was not valid JSON", files: architectureFiles });
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    result.stages.push({ id: "ai:architecture", stage: "architecture", status: "failed", findings: 0, error: message, files: architectureFiles });
-    result.error = message;
-    // A failed architecture stage does not stop module review, but it does
-    // mean the whole analysis cannot be reported as clean.
-    if (/GEMINI_API_KEY|missing|unauthorized|401|403/i.test(message)) {
-      result.status = "failed";
-      return result;
+  const archStartedAt = new Date().toISOString();
+  if (resumed.has("ai:architecture")) {
+    result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
+  } else {
+    persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "running", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: null, error: null, errorClass: null }));
+    try {
+      const text = await transport({ system: SYSTEM_PROMPT, user: architecturePrompt(index), stage: "architecture" });
+      const parsed = parseJsonObject(text);
+      if (parsed) {
+        result.architecture = {
+          summary: String(parsed.summary ?? "").slice(0, 2000),
+          trustBoundaries: Array.isArray(parsed.trustBoundaries) ? parsed.trustBoundaries.map(String).slice(0, 20) : [],
+          sensitiveOperations: Array.isArray(parsed.sensitiveOperations) ? parsed.sensitiveOperations.map(String).slice(0, 20) : [],
+        };
+        result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
+        persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "completed", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+      } else {
+        result.stages.push({ id: "ai:architecture", stage: "architecture", status: "failed", findings: 0, error: "response was not valid JSON", files: architectureFiles });
+        persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "failed", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
+      }
+    } catch (error) {
+      const classified = classifyError(error);
+      const message = classified.message;
+      result.stages.push({ id: "ai:architecture", stage: "architecture", status: classified.status, findings: 0, error: message, files: architectureFiles });
+      result.error = message;
+      persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: classified.status, files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: new Date().toISOString(), error: message, errorClass: classified.errorClass }));
+      // A failed architecture stage does not stop module review, but it does
+      // mean the whole analysis cannot be reported as clean.
+      if (classified.stop) {
+        stopAll = true;
+        result.status = "failed";
+        if (/GEMINI_API_KEY|missing|unauthorized|401|403/i.test(message)) {
+          return result;
+        }
+      }
     }
   }
 
@@ -317,36 +389,60 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   };
 
   const reviewBatch = async (batch: ContextBatch, stage: AiStage, user: string, stageId: string) => {
+    const startedAt = new Date().toISOString();
     progress(`${stageId} (${batch.files.length} file(s))`);
+    if (resumed.has(stageId)) {
+      result.stages.push({ id: stageId, stage, status: "completed", findings: 0, error: null, files: batch.files });
+      return;
+    }
+    persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
     try {
       const text = await transport({ system: SYSTEM_PROMPT, user, stage });
       recordTransmission(batch.files);
       const parsed = parseJsonObject(text);
       if (!parsed) {
         result.stages.push({ id: stageId, stage, status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
+        persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
         return;
       }
+      // collect but track accepted count and findings for this stage
+      const before = result.findings.length;
       collect(parsed, stageId, stage, batch.files);
+      const accepted = result.findings.length - before;
+      const stageFindings = result.findings.slice(before);
+      persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "completed", files: batch.files, findings: stageFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+      // fix findings count on the pushed stage (collect pushed with accepted)
+      const last = result.stages[result.stages.length - 1];
+      if (last && last.id === stageId) last.findings = accepted;
     } catch (error) {
+      const classified = classifyError(error);
       result.stages.push({
         id: stageId,
         stage,
-        status: "failed",
+        status: classified.status,
         findings: 0,
-        error: error instanceof Error ? error.message : String(error),
+        error: classified.message,
         files: batch.files,
       });
+      persistStage?.(makeStageRecord({ id: stageId, type: stage, status: classified.status, files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass }));
+      if (classified.stop) stopAll = true;
     }
   };
 
   // ── Stage C/F: module review with gap discovery ───────────────────────────
   for (const batch of batches) {
+    if (stopAll) {
+      const stageId = `ai:${batch.id}`;
+      result.stages.push({ id: stageId, stage: "module", status: "pending", findings: 0, error: null, files: batch.files });
+      persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
+      continue;
+    }
     await reviewBatch(batch, "module", modulePrompt(batch, result.architecture), `ai:${batch.id}`);
   }
 
   // ── Stage D/E: investigate local scanner findings ─────────────────────────
   const localFindings = (options.localFindings ?? []).filter((finding) => finding.source !== "ai");
-  if (localFindings.length > 0) {
+  if (!stopAll && localFindings.length > 0) {
     const related = new Set(localFindings.map((finding) => finding.file));
     const investigationFiles = index.files.filter((file) => related.has(file.path));
     if (investigationFiles.length > 0) {
@@ -355,45 +451,59 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 2 },
       );
       if (batch) {
-        try {
-          const text = await transport({
-            system: SYSTEM_PROMPT,
-            user: investigationPrompt(localFindings, batch, result.architecture),
-            stage: "investigation",
-          });
-          recordTransmission(batch.files);
-          const parsed = parseJsonObject(text);
-          if (parsed) {
-            const assessments = Array.isArray(parsed.assessments) ? parsed.assessments : [];
-            for (const item of assessments) {
-              const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
-              if (!file) continue;
-              result.assessments.push({
-                fingerprint: "",
-                file,
-                line: Number(item?.line ?? 0),
-                assessment: `${String(item?.assessment ?? "unknown")}: ${String(item?.reason ?? "").slice(0, 300)}`,
-              });
+        const stageId = "ai:investigation";
+        if (resumed.has(stageId)) {
+          result.stages.push({ id: stageId, stage: "investigation", status: "completed", findings: 0, error: null, files: batch.files });
+        } else {
+          const startedAt = new Date().toISOString();
+          persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
+          try {
+            const text = await transport({
+              system: SYSTEM_PROMPT,
+              user: investigationPrompt(localFindings, batch, result.architecture),
+              stage: "investigation",
+            });
+            recordTransmission(batch.files);
+            const parsed = parseJsonObject(text);
+            if (parsed) {
+              const assessments = Array.isArray(parsed.assessments) ? parsed.assessments : [];
+              for (const item of assessments) {
+                const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
+                if (!file) continue;
+                result.assessments.push({
+                  fingerprint: "",
+                  file,
+                  line: Number(item?.line ?? 0),
+                  assessment: `${String(item?.assessment ?? "unknown")}: ${String(item?.reason ?? "").slice(0, 300)}`,
+                });
+              }
+              const beforeInv = result.findings.length;
+              collect(parsed, stageId, "investigation", batch.files);
+              const invFindings = result.findings.slice(beforeInv);
+              persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "completed", files: batch.files, findings: invFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+            } else {
+              result.stages.push({ id: stageId, stage: "investigation", status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
+              persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
             }
-            collect(parsed, "ai:investigation", "investigation", batch.files);
-          } else {
-            result.stages.push({ id: "ai:investigation", stage: "investigation", status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
+          } catch (error) {
+            const classified = classifyError(error);
+            result.stages.push({
+              id: stageId,
+              stage: "investigation",
+              status: classified.status,
+              findings: 0,
+              error: classified.message,
+              files: batch.files,
+            });
+            persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: classified.status, files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass }));
+            if (classified.stop) stopAll = true;
           }
-        } catch (error) {
-          result.stages.push({
-            id: "ai:investigation",
-            stage: "investigation",
-            status: "failed",
-            findings: 0,
-            error: error instanceof Error ? error.message : String(error),
-            files: batch.files,
-          });
         }
       }
     }
   }
 
-  const failed = result.stages.filter((stage) => stage.status === "failed");
+  const failed = result.stages.filter((stage) => stage.status === "failed" || stage.status === "unknown");
   const completed = result.stages.filter((stage) => stage.status === "completed");
   result.status = completed.length === 0 ? "failed" : failed.length > 0 ? "partial" : "completed";
   if (failed.length > 0 && !result.error) result.error = failed[0].error;

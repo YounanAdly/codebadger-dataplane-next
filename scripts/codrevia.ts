@@ -20,8 +20,8 @@
  * authenticated synchronisation step later.
  */
 
-import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   TOOL_DESCRIPTORS,
   discoverTool,
@@ -29,6 +29,7 @@ import {
   trivyDatabasePresent,
   runLocalScan,
   readJournal,
+  readStages,
   defaultJournalRoot,
   runProcess,
   planConcurrency,
@@ -207,6 +208,75 @@ async function cmdResume(runId: string | undefined, target: string | undefined, 
   console.log(`Resumed ${summary.runId}: ${summary.status}, ${summary.findings.length} finding(s).`);
 }
 
+function cmdPlan(runId: string | undefined, flags: Record<string, string | boolean>): void {
+  if (!runId) throw new Error("usage: codrevia scan plan <run-id>");
+  const root = strFlag(flags, "journal-dir") ?? undefined;
+  const journal = readJournal(runId, root);
+  if (!journal) throw new Error(`no local journal for run ${runId}`);
+  console.log(`Run: ${journal.meta.runId}`);
+  console.log(`Status: ${journal.meta.status}`);
+  console.log(`Target: ${journal.meta.targetDir}`);
+  console.log(`Commit: ${journal.meta.commitSha ?? "(none)"}`);
+  console.log(`Profile: ${journal.meta.profile}`);
+  console.log(`AI enabled: ${journal.meta.aiEnabled}`);
+  console.log(`Findings (persisted): ${journal.findings.length}`);
+  console.log("");
+  // Stage statuses
+  const persistedStages = readStages(runId, root);
+  let stages: Array<{ id: string; status: string; findings: number; files: string[]; error: string | null }> = [];
+  if (Object.keys(persistedStages).length > 0) {
+    stages = Object.values(persistedStages).map((s) => ({
+      id: s.id,
+      status: s.status,
+      findings: Array.isArray(s.findings) ? s.findings.length : 0,
+      files: s.files ?? [],
+      error: s.error ?? null,
+    }));
+  } else {
+    // Legacy: derive from ai-transmission.json
+    const transmissionPath = join(journal.path, "ai-transmission.json");
+    if (existsSync(transmissionPath)) {
+      try {
+        const t = JSON.parse(readFileSync(transmissionPath, "utf8"));
+        stages = (Array.isArray(t.stages) ? t.stages : []).map((s: any) => ({
+          id: String(s.id),
+          status: String(s.status),
+          findings: Number(s.findings ?? 0),
+          files: Array.isArray(s.files) ? s.files : [],
+          error: s.error ?? null,
+        }));
+      } catch {
+        // ignore
+      }
+    }
+  }
+  console.log("AI stages:");
+  for (const stage of stages) {
+    console.log(`  ${stage.id.padEnd(24)} ${stage.status.padEnd(10)} findings=${stage.findings}${stage.error ? ` error=${stage.error}` : ""}`);
+  }
+  const reusable = stages.filter((s) => s.status === "completed").map((s) => s.id);
+  const eligible = stages.filter((s) => s.status === "failed" || s.status === "unknown" || s.status === "pending").map((s) => s.id);
+  console.log("");
+  console.log(`Reusable stages (${reusable.length}): ${reusable.join(", ") || "none"}`);
+  console.log(`Eligible failed/pending stages (${eligible.length}): ${eligible.join(", ") || "none"}`);
+  console.log("");
+  console.log("Source batches for final aggregation:");
+  for (const id of Object.keys(journal.batches)) console.log(`  - ${id} (${journal.batches[id].findings} finding(s))`);
+  console.log("");
+  console.log("Expected actions:");
+  console.log(`  Reuse completed AI stages: ${reusable.length}`);
+  console.log(`  Retry eligible AI stages: ${eligible.length}`);
+  console.log(`  Rerun native rules: No`);
+  console.log(`  Rerun Semgrep: No`);
+  console.log(`  Rerun Trivy: No`);
+  console.log(`  Rerun Gitleaks: No`);
+  console.log(`  Rerun OSV Scanner: No`);
+  console.log(`  Gemini API requests: 0 (planning only)`);
+  console.log(`  Remote sync: 0 (planning only)`);
+  console.log("");
+  console.log("Unresolved compatibility issues: none (read-only plan)");
+}
+
 function cmdStatus(runId: string | undefined, flags: Record<string, string | boolean>): void {
   if (!runId) throw new Error("usage: codrevia scan status <run-id>");
   const journal = readJournal(runId, strFlag(flags, "journal-dir") ?? undefined);
@@ -331,7 +401,14 @@ export async function main(argv: string[]): Promise<number> {
       return 1;
     }
     if (group === "scan") {
-      if (action === "resume") return await cmdResume(extra, positional[3], flags), 0;
+      if (action === "plan") return cmdPlan(positional[2], flags), 0;
+      if (action === "resume") {
+        if (boolFlag(flags, "dry-run")) {
+          cmdPlan(extra, flags);
+          return 0;
+        }
+        return await cmdResume(extra, positional[3], flags), 0;
+      }
       if (action === "status") return cmdStatus(action === "status" ? positional[2] : undefined, flags), 0;
       if (action === "sync") return await cmdSync(positional[2], flags), 0;
       if (action === "export") return cmdExport(positional[2], flags), 0;

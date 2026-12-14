@@ -14,7 +14,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
@@ -185,6 +185,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   // ── Resume ────────────────────────────────────────────────────────────────
   let resumedBatches = new Set<string>();
   let resumedBatchFindings: Record<string, NormalizedFinding[]> = {};
+  let resumedStageIds = new Set<string>();
+  let baselineAiFindings: NormalizedFinding[] = [];
   let journal: LocalJournal;
   if (options.resume) {
     if (!options.runId) throw new Error("resume needs an explicit --run-id");
@@ -196,6 +198,37 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
     resumedBatches = new Set(compatibility.completedBatchIds);
     resumedBatchFindings = loaded.findingsByBatch;
+    // AI is re-run at stage level on resume (completed stages are skipped internally).
+    resumedBatches.delete("ai:review");
+    resumedBatches.delete("correlation:dedupe");
+    // Stage-level resume (new architecture).
+    const stages = loaded.stages ?? {};
+    const completedStages = Object.values(stages).filter((stage) => stage.status === "completed");
+    resumedStageIds = new Set(completedStages.map((stage) => stage.id));
+    baselineAiFindings = completedStages.flatMap((stage) => stage.findings ?? []);
+    // Legacy recovery: no stage records but an ai-transmission.json with stage metadata.
+    if (Object.keys(stages).length === 0) {
+      try {
+        const transmissionPath = join(loaded.path, "ai-transmission.json");
+        if (existsSync(transmissionPath)) {
+          const transmission = JSON.parse(readFileSync(transmissionPath, "utf8"));
+          const legacyStages = Array.isArray(transmission?.stages) ? transmission.stages : [];
+          for (const stage of legacyStages) {
+            if (stage?.status === "completed" && typeof stage?.id === "string") {
+              resumedStageIds.add(stage.id);
+            }
+          }
+          // Preserve the original 30 AI findings as an immutable baseline.
+          const aiBatchFindings = loaded.findingsByBatch["ai:review"] ?? [];
+          baselineAiFindings = aiBatchFindings.slice();
+          limitations.push(`legacy run: ${resumedStageIds.size} completed AI stage(s) reused, ${baselineAiFindings.length} baseline AI finding(s) preserved`);
+        }
+      } catch {
+        // ignore unreadable transmission; fall through
+      }
+    } else if (completedStages.length > 0) {
+      limitations.push(`resumed AI stages: ${completedStages.length} completed, ${Object.values(stages).filter((s) => s.status !== "completed").length} pending/failed`);
+    }
     journal = new LocalJournal(
       resolve(options.journalRoot ?? (await import("./local-journal.ts")).defaultJournalRoot()),
       { ...loaded.meta, profile, updatedAt: new Date().toISOString() },
@@ -320,7 +353,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
   }
 
-  const externalResults = await mapWithConcurrency(runnable, plan.serializeHeavy ? 1 : plan.limit, async (discovered) => {
+  const toRun = runnable.filter((discovered) => !resumedBatches.has(`external:${discovered.descriptor.id}`));
+  const externalResults = await mapWithConcurrency(toRun, plan.serializeHeavy ? 1 : plan.limit, async (discovered) => {
     const id = discovered.descriptor.id;
     const batchId = `external:${id}`;
     let scannerResult: ScannerResult;
@@ -383,6 +417,29 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     return { batchId, scannerResult };
   });
 
+  // Reused external scanners on resume (no re-execution).
+  if (resumedBatches.size > 0) {
+    for (const discovered of runnable) {
+      const id = `external:${discovered.descriptor.id}`;
+      if (!resumedBatches.has(id)) continue;
+      const saved = resumedBatchFindings[id] ?? [];
+      externalResults.push({
+        batchId: id,
+        scannerResult: {
+          tool: discovered.descriptor.id,
+          status: "ok",
+          version: discovered.version,
+          exitCode: 0,
+          durationMs: 0,
+          invocation: "(reused from local journal)",
+          findings: saved,
+          error: null,
+          warnings: ["reused from the local journal"],
+        } as any,
+      });
+    }
+  }
+
   for (const { batchId, scannerResult } of externalResults) {
     const batch = emptyBatch(batchId, "external", scannerResult.tool);
     batch.status = scannerResult.status === "ok" || scannerResult.status === "no-findings" ? "completed" : scannerResult.status === "skipped" ? "skipped" : "failed";
@@ -412,6 +469,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   if (offline && toolIds.length === 0) limitations.push("light profile runs native checks only");
 
   // ── Hybrid AI stage (explicit consent required) ───────────────────────────
+  let aiStagesIncomplete = false;
   if (aiRequested) {
     if (!options.aiConsent) {
       limitations.push("AI analysis requested without --ai-consent; no source code was transmitted");
@@ -425,6 +483,12 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           targetDir,
           consent: true,
           localFindings: allFindings,
+          model: undefined,
+          resumeStageIds: resumedStageIds,
+          commitSha,
+          profile,
+          configHash: fingerprint.configHash,
+          persistStage: (stage) => journal.saveStage(stage),
           onProgress: (message) => options.onProgress?.({ batchId: "ai:review", status: "running", message }),
         });
         atomicWriteJson(join(journal.dir, "ai-transmission.json"), {
@@ -435,16 +499,27 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           droppedFindings: ai.droppedFindings,
         });
         for (const stage of ai.stages) {
-          if (stage.status === "failed") limitations.push(`${stage.id} failed: ${stage.error ?? "unknown"}`);
+          if (stage.status === "failed" || stage.status === "unknown" || stage.status === "pending" || stage.status === "running") {
+            aiStagesIncomplete = true;
+            limitations.push(`${stage.id} ${stage.status}: ${stage.error ?? "unknown"}`);
+          }
         }
         if (ai.droppedFindings.length > 0) {
           limitations.push(`${ai.droppedFindings.length} AI finding(s) dropped: the cited file/line is not in this commit`);
         }
-        if (ai.status === "failed") {
+        // Merge newly generated findings with the preserved baseline (no double count by fingerprint).
+        const merged: NormalizedFinding[] = [];
+        const seen = new Set<string>();
+        for (const finding of [...baselineAiFindings, ...ai.findings]) {
+          if (seen.has(finding.fingerprint)) continue;
+          seen.add(finding.fingerprint);
+          merged.push(finding);
+        }
+        if (ai.status === "failed" && merged.length === 0 && baselineAiFindings.length === 0) {
           return { findings: [], warnings: ["AI analysis failed; local scanner findings are preserved"], error: ai.error ?? "AI analysis failed" };
         }
         return {
-          findings: ai.findings,
+          findings: merged,
           warnings: ai.status === "partial" ? ["AI analysis partially completed"] : [],
           error: null,
         };
@@ -479,7 +554,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
 
   if (aiRequested) {
     const aiBatch = batches.find((batch) => batch.id === "ai:review");
-    if (!aiBatch || aiBatch.status !== "completed") {
+    if (!aiBatch || aiBatch.status !== "completed" || aiStagesIncomplete) {
       if (status === "completed") status = "completed_with_warnings";
     }
   }

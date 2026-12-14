@@ -44,6 +44,28 @@ export interface JournalEvent {
   detail?: string | null;
 }
 
+export interface StageRecord {
+  /** Unique stage id (e.g. "ai:architecture", "ai:ai-module-1"). */
+  id: string;
+  /** Stage type: architecture | module | investigation. */
+  type: string;
+  status: "pending" | "running" | "completed" | "failed" | "unknown";
+  model: string | null;
+  files: string[];
+  findings: NormalizedFinding[];
+  startedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+  /** Safe error classification (e.g. quota_daily_exhausted, provider_unavailable). */
+  errorClass: string | null;
+  /** Compatibility inputs used to decide whether a completed result may be reused. */
+  runId: string | null;
+  targetDir: string | null;
+  commitSha: string | null;
+  profile: string | null;
+  configHash: string | null;
+}
+
 export interface LoadedJournal {
   meta: JournalMeta;
   events: JournalEvent[];
@@ -51,6 +73,8 @@ export interface LoadedJournal {
   findings: NormalizedFinding[];
   /** Findings grouped by the batch that produced them (used on resume). */
   findingsByBatch: Record<string, NormalizedFinding[]>;
+  /** Independently persisted AI stage records (empty for legacy runs). */
+  stages: Record<string, StageRecord>;
   path: string;
 }
 
@@ -76,14 +100,33 @@ export class LocalJournal {
   private readonly seenEventIds: Set<string>;
   private meta: JournalMeta;
 
+  readonly stagesDir: string;
+
   constructor(root: string, meta: JournalMeta, existingEvents: JournalEvent[] = []) {
     this.dir = join(root, meta.runId);
     mkdirSync(join(this.dir, "batches"), { recursive: true });
+    this.stagesDir = join(this.dir, "stages");
+    mkdirSync(this.stagesDir, { recursive: true });
     this.metaPath = join(this.dir, "meta.json");
     this.eventsPath = join(this.dir, "events.jsonl");
     this.meta = meta;
     this.seenEventIds = new Set(existingEvents.map((event) => event.eventId));
     atomicWrite(this.metaPath, JSON.stringify(meta, null, 2) + "\n");
+  }
+
+  /** Sanitise a stage id into a safe file name. */
+  private stageFileName(stageId: string): string {
+    return `${stageId.replace(/[^a-zA-Z0-9._-]/g, "_")}.json`;
+  }
+
+  /** Persist one AI stage record atomically. */
+  saveStage(stage: StageRecord): void {
+    atomicWrite(join(this.stagesDir, this.stageFileName(stage.id)), JSON.stringify(stage, null, 2) + "\n");
+  }
+
+  /** Read all persisted stage records for this run. */
+  readStages(): Record<string, StageRecord> {
+    return readStagesFromDir(this.stagesDir);
   }
 
   static start(input: {
@@ -178,6 +221,27 @@ export class LocalJournal {
   }
 }
 
+function readStagesFromDir(stagesDir: string): Record<string, StageRecord> {
+  const out: Record<string, StageRecord> = {};
+  if (!existsSync(stagesDir)) return out;
+  for (const name of readdirSync(stagesDir)) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(join(stagesDir, name), "utf8")) as StageRecord;
+      if (parsed && typeof parsed.id === "string") out[parsed.id] = parsed;
+    } catch {
+      // ignore unreadable stage files
+    }
+  }
+  return out;
+}
+
+/** Read persisted stage records for a run (empty if none). */
+export function readStages(runId: string, root?: string): Record<string, StageRecord> {
+  const dir = join(resolve(root ?? defaultJournalRoot()), runId, "stages");
+  return readStagesFromDir(dir);
+}
+
 export function readJournal(runId: string, root?: string): LoadedJournal | null {
   const dir = join(resolve(root ?? defaultJournalRoot()), runId);
   const metaPath = join(dir, "meta.json");
@@ -200,6 +264,7 @@ export function readJournal(runId: string, root?: string): LoadedJournal | null 
   const batches: Record<string, BatchRecord> = {};
   const findings: NormalizedFinding[] = [];
   const findingsByBatch: Record<string, NormalizedFinding[]> = {};
+  const stages: Record<string, StageRecord> = {};
   const batchDir = join(dir, "batches");
   const completed = new Set(events.filter((event) => event.type === "batch_completed").map((event) => event.batchId));
   if (existsSync(batchDir)) {
@@ -231,7 +296,12 @@ export function readJournal(runId: string, root?: string): LoadedJournal | null 
     }
   }
 
-  return { meta, events, batches, findings, findingsByBatch, path: dir };
+  // Load independently persisted stage records (empty for legacy runs).
+  const stagesDir = join(dir, "stages");
+  if (existsSync(stagesDir)) {
+    Object.assign(stages, readStagesFromDir(stagesDir));
+  }
+  return { meta, events, batches, findings, findingsByBatch, stages, path: dir };
 }
 
 export interface ResumeCompatibility {
@@ -249,6 +319,7 @@ export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFi
   }
   if (saved.ruleCatalog !== current.ruleCatalog) reasons.push("rule catalog fingerprint changed");
   if (saved.profile !== current.profile) reasons.push(`profile changed: ${saved.profile} vs ${current.profile}`);
+  if (saved.configHash !== current.configHash) reasons.push(`config changed: ${saved.configHash} vs ${current.configHash}`);
   for (const [tool, version] of Object.entries(current.toolVersions)) {
     if ((saved.toolVersions?.[tool] ?? null) !== version) {
       reasons.push(`tool version changed for ${tool}: ${saved.toolVersions?.[tool] ?? "none"} vs ${version ?? "none"}`);
