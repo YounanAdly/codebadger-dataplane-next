@@ -416,14 +416,17 @@ export function loadRuleBundle(
   }
   const text = [commonText, platformText, repoText].filter(Boolean).join(separator);
 
-  console.log(
-    `[rule-loader] loaded: common=[${commonRuleFiles.join(", ")}] platforms=[${platformRuleFiles.join(
-      ", "
-    )}] repo=[${repoRuleFiles.join(", ")}]` +
-      (skipped.length ? ` skipped=[${skipped.join(", ")}]` : "") +
-      (fallbackUsed ? " fallback=unknown" : "") +
-      (truncated ? ` truncated=true` : "")
-  );
+  // CLI scans keep terminal output clean; the server keeps its diagnostic log.
+  if (process.env.CODREVIA_QUIET_LOGS !== "1") {
+    console.log(
+      `[rule-loader] loaded: common=[${commonRuleFiles.join(", ")}] platforms=[${platformRuleFiles.join(
+        ", "
+      )}] repo=[${repoRuleFiles.join(", ")}]` +
+        (skipped.length ? ` skipped=[${skipped.join(", ")}]` : "") +
+        (fallbackUsed ? " fallback=unknown" : "") +
+        (truncated ? ` truncated=true` : "")
+    );
+  }
 
   return {
     text,

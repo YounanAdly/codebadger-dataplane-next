@@ -1,0 +1,264 @@
+// src/lib/security-tools/local-journal.ts
+/**
+ * Durable local run journal for offline / CLI assessments.
+ *
+ * Layout (default root: ~/.codrevia/runs):
+ *   <runId>/meta.json          run identity + fingerprint (atomic writes)
+ *   <runId>/events.jsonl       append-only, stable event ids (idempotent)
+ *   <runId>/batches/<id>.json  normalized findings for one completed batch
+ *
+ * A batch only counts as complete when its findings file AND its
+ * `batch_completed` event exist. Writes are atomic (tmp + rename), so a killed
+ * process leaves a consistent state. This journal is LOCAL ONLY: it never
+ * claims that the Control Plane database holds the results.
+ */
+
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import type { BatchRecord, NormalizedFinding, ScanFingerprint, ScanProfile, RunStatus } from "./types.ts";
+
+export interface JournalMeta {
+  runId: string;
+  targetDir: string;
+  profile: ScanProfile;
+  offline: boolean;
+  aiEnabled: boolean;
+  startedAt: string;
+  updatedAt: string;
+  status: RunStatus;
+  commitSha: string | null;
+  fingerprint: ScanFingerprint;
+  /** Always "local" — the Control Plane has not been told about this run. */
+  persistence: "local";
+}
+
+export interface JournalEvent {
+  eventId: string;
+  at: string;
+  type: "run_created" | "batch_started" | "batch_completed" | "batch_failed" | "run_finished" | "run_resumed";
+  batchId?: string;
+  status?: string;
+  findings?: number;
+  detail?: string | null;
+}
+
+export interface LoadedJournal {
+  meta: JournalMeta;
+  events: JournalEvent[];
+  batches: Record<string, BatchRecord>;
+  findings: NormalizedFinding[];
+  /** Findings grouped by the batch that produced them (used on resume). */
+  findingsByBatch: Record<string, NormalizedFinding[]>;
+  path: string;
+}
+
+export function defaultJournalRoot(): string {
+  return process.env.CODREVIA_JOURNAL_DIR || join(homedir(), ".codrevia", "runs");
+}
+
+export function newRunId(): string {
+  const stamp = new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15);
+  return `crv-${stamp}-${createHash("sha256").update(String(process.hrtime.bigint())).digest("hex").slice(0, 6)}`;
+}
+
+function atomicWrite(path: string, content: string): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, path);
+}
+
+export class LocalJournal {
+  readonly dir: string;
+  readonly metaPath: string;
+  readonly eventsPath: string;
+  private readonly seenEventIds: Set<string>;
+  private meta: JournalMeta;
+
+  constructor(root: string, meta: JournalMeta, existingEvents: JournalEvent[] = []) {
+    this.dir = join(root, meta.runId);
+    mkdirSync(join(this.dir, "batches"), { recursive: true });
+    this.metaPath = join(this.dir, "meta.json");
+    this.eventsPath = join(this.dir, "events.jsonl");
+    this.meta = meta;
+    this.seenEventIds = new Set(existingEvents.map((event) => event.eventId));
+    atomicWrite(this.metaPath, JSON.stringify(meta, null, 2) + "\n");
+  }
+
+  static start(input: {
+    runId?: string;
+    root?: string;
+    targetDir: string;
+    profile: ScanProfile;
+    offline: boolean;
+    aiEnabled: boolean;
+    commitSha: string | null;
+    fingerprint: ScanFingerprint;
+  }): LocalJournal {
+    const root = resolve(input.root ?? defaultJournalRoot());
+    const runId = input.runId ?? newRunId();
+    const now = new Date().toISOString();
+    const meta: JournalMeta = {
+      runId,
+      targetDir: input.targetDir,
+      profile: input.profile,
+      offline: input.offline,
+      aiEnabled: input.aiEnabled,
+      startedAt: now,
+      updatedAt: now,
+      status: "partially_completed",
+      commitSha: input.commitSha,
+      fingerprint: input.fingerprint,
+      persistence: "local",
+    };
+    const journal = new LocalJournal(root, meta);
+    journal.append({ eventId: `${runId}:run_created`, at: now, type: "run_created" });
+    return journal;
+  }
+
+  get runId(): string {
+    return this.meta.runId;
+  }
+
+  /** Append an event; duplicates by eventId are ignored (idempotent). */
+  append(event: JournalEvent): boolean {
+    if (this.seenEventIds.has(event.eventId)) return false;
+    this.seenEventIds.add(event.eventId);
+    appendFileSync(this.eventsPath, JSON.stringify(event) + "\n", "utf8");
+    return true;
+  }
+
+  saveBatchFindings(batchId: string, findings: NormalizedFinding[]): void {
+    atomicWrite(join(this.dir, "batches", `${batchId}.json`), JSON.stringify(findings, null, 2) + "\n");
+  }
+
+  completeBatch(batch: BatchRecord, findings: NormalizedFinding[]): void {
+    // Findings are durable BEFORE the completion event: a crash between the two
+    // leaves the batch un-completed, never half-completed.
+    this.saveBatchFindings(batch.id, findings);
+    this.append({
+      eventId: `${this.meta.runId}:${batch.id}:completed`,
+      at: batch.completedAt ?? new Date().toISOString(),
+      type: "batch_completed",
+      batchId: batch.id,
+      status: batch.status,
+      findings: findings.length,
+    });
+  }
+
+  failBatch(batch: BatchRecord): void {
+    this.append({
+      eventId: `${this.meta.runId}:${batch.id}:failed`,
+      at: batch.completedAt ?? new Date().toISOString(),
+      type: "batch_failed",
+      batchId: batch.id,
+      status: batch.status,
+      detail: batch.error,
+    });
+  }
+
+  finish(status: RunStatus): void {
+    this.meta = { ...this.meta, status, updatedAt: new Date().toISOString() };
+    atomicWrite(this.metaPath, JSON.stringify(this.meta, null, 2) + "\n");
+    this.append({
+      eventId: `${this.meta.runId}:run_finished`,
+      at: this.meta.updatedAt,
+      type: "run_finished",
+      status,
+    });
+  }
+
+  recordResume(): void {
+    this.append({
+      eventId: `${this.meta.runId}:run_resumed:${new Date().toISOString()}`,
+      at: new Date().toISOString(),
+      type: "run_resumed",
+    });
+  }
+}
+
+export function readJournal(runId: string, root?: string): LoadedJournal | null {
+  const dir = join(resolve(root ?? defaultJournalRoot()), runId);
+  const metaPath = join(dir, "meta.json");
+  if (!existsSync(metaPath)) return null;
+  const meta = JSON.parse(readFileSync(metaPath, "utf8")) as JournalMeta;
+
+  const events: JournalEvent[] = [];
+  const eventsPath = join(dir, "events.jsonl");
+  if (existsSync(eventsPath)) {
+    for (const line of readFileSync(eventsPath, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        events.push(JSON.parse(line) as JournalEvent);
+      } catch {
+        // A torn last line from a hard kill is ignored; the batch simply reruns.
+      }
+    }
+  }
+
+  const batches: Record<string, BatchRecord> = {};
+  const findings: NormalizedFinding[] = [];
+  const findingsByBatch: Record<string, NormalizedFinding[]> = {};
+  const batchDir = join(dir, "batches");
+  const completed = new Set(events.filter((event) => event.type === "batch_completed").map((event) => event.batchId));
+  if (existsSync(batchDir)) {
+    for (const name of readdirSync(batchDir)) {
+      if (!name.endsWith(".json")) continue;
+      const batchId = name.slice(0, -5);
+      let parsed: NormalizedFinding[] = [];
+      try {
+        parsed = JSON.parse(readFileSync(join(batchDir, name), "utf8")) as NormalizedFinding[];
+      } catch {
+        continue;
+      }
+      // Findings without a completion event are not trusted as complete.
+      if (!completed.has(batchId)) continue;
+      batches[batchId] = {
+        id: batchId,
+        kind: batchId.startsWith("native") ? "native" : batchId.startsWith("correlation") ? "correlation" : "external",
+        tool: (batchId.split(":")[1] as BatchRecord["tool"]) ?? null,
+        status: "completed",
+        startedAt: null,
+        completedAt: events.find((event) => event.batchId === batchId && event.type === "batch_completed")?.at ?? null,
+        durationMs: null,
+        findings: parsed.length,
+        error: null,
+        warnings: [],
+      };
+      findings.push(...parsed);
+      findingsByBatch[batchId] = parsed;
+    }
+  }
+
+  return { meta, events, batches, findings, findingsByBatch, path: dir };
+}
+
+export interface ResumeCompatibility {
+  compatible: boolean;
+  reasons: string[];
+  completedBatchIds: string[];
+}
+
+/** Resume is only allowed for the same commit, profile and rule/tool fingerprint. */
+export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFingerprint): ResumeCompatibility {
+  const reasons: string[] = [];
+  const saved = journal.meta.fingerprint;
+  if (journal.meta.commitSha !== current.commitSha) {
+    reasons.push(`commit changed: journal ${journal.meta.commitSha ?? "none"} vs current ${current.commitSha ?? "none"}`);
+  }
+  if (saved.ruleCatalog !== current.ruleCatalog) reasons.push("rule catalog fingerprint changed");
+  if (saved.profile !== current.profile) reasons.push(`profile changed: ${saved.profile} vs ${current.profile}`);
+  for (const [tool, version] of Object.entries(current.toolVersions)) {
+    if ((saved.toolVersions?.[tool] ?? null) !== version) {
+      reasons.push(`tool version changed for ${tool}: ${saved.toolVersions?.[tool] ?? "none"} vs ${version ?? "none"}`);
+    }
+  }
+  return {
+    compatible: reasons.length === 0,
+    reasons,
+    completedBatchIds: Object.values(journal.batches)
+      .filter((batch) => batch.status === "completed")
+      .map((batch) => batch.id),
+  };
+}

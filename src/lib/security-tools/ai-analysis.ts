@@ -1,0 +1,401 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- scanner/AI JSON is untrusted and validated at runtime */
+// src/lib/security-tools/ai-analysis.ts
+/**
+ * Hybrid AI security analysis (Gemini) on top of the local scanner layer.
+ *
+ * Stages:
+ *   A/B  architecture + security map        (repository map only, no raw code)
+ *   C/F  module batches                     (redacted code, gap discovery)
+ *   D/E  scanner-finding investigation      (local findings + related code)
+ *
+ * Hard rules enforced here:
+ * - explicit authorization is required before any source text is sent;
+ * - every transmitted file passes the context index exclusions + redaction;
+ * - one transport call per stage, no retry, no provider fallback;
+ * - every AI finding must point at a real file and line, or it is dropped;
+ * - a failed stage never removes locally produced scanner findings.
+ */
+
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DEFAULT_GEMINI_MODEL } from "../reviewer-core/gemini-model.ts";
+import { sendProviderRequest } from "../reviewer-core/provider-transport.ts";
+import { buildFinding, toRelativePath } from "./normalize.ts";
+import type { NormalizedFinding } from "./types.ts";
+import {
+  buildRepositoryContextIndex,
+  planContextBatches,
+  type ContextBatch,
+  type RepositoryContextIndex,
+} from "./ai-context.ts";
+
+export type AiStage = "architecture" | "module" | "investigation";
+
+export interface AiTransportRequest {
+  system: string;
+  user: string;
+  stage: AiStage;
+}
+
+/** One request in, one text out. Implementations MUST NOT retry. */
+export type AiTransport = (request: AiTransportRequest) => Promise<string>;
+
+export interface AiStageResult {
+  id: string;
+  stage: AiStage;
+  status: "completed" | "failed" | "skipped";
+  findings: number;
+  error: string | null;
+  files: string[];
+}
+
+export interface AiArchitecture {
+  summary: string;
+  trustBoundaries: string[];
+  sensitiveOperations: string[];
+}
+
+export interface AiAnalysisOptions {
+  targetDir: string;
+  /** Must be true; the caller proves the operator authorized transmission. */
+  consent: boolean;
+  localFindings?: NormalizedFinding[];
+  model?: string;
+  transport?: AiTransport;
+  maxBatches?: number;
+  onProgress?: (message: string) => void;
+}
+
+export interface AiAnalysisResult {
+  status: "completed" | "partial" | "failed" | "skipped";
+  model: string;
+  architecture: AiArchitecture | null;
+  findings: NormalizedFinding[];
+  assessments: Array<{ fingerprint: string; file: string; line: number; assessment: string }>;
+  stages: AiStageResult[];
+  transmitted: Array<{ file: string; bytes: number }>;
+  droppedFindings: Array<{ file: string; line: number; reason: string }>;
+  error: string | null;
+}
+
+const SYSTEM_PROMPT = `You are Codrevia's application security reviewer.
+You receive source code that the operator explicitly authorized for analysis.
+Report only vulnerabilities you can prove from the shown code.
+Every finding MUST cite a file path exactly as given and a line that exists.
+Never invent files, line numbers or code. Never output secrets you see.
+Return ONE JSON object and nothing else, with this shape:
+{"findings":[{"file":"path/as/given","line":123,"title":"short title","description":"why it is exploitable, with the data flow","severity":"critical|high|medium|low","confidence":"high|medium|low","cwe":["CWE-89"],"remediation":"concrete fix","evidence":"the exact source line"}],"summary":"two sentences","notes":["optional"]}`;
+
+function fenceStripped(text: string): string {
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+function parseJsonObject(text: string): any | null {
+  try {
+    return JSON.parse(fenceStripped(text));
+  } catch {
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(text.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function lineAt(targetDir: string, relPath: string, line: number): string | null {
+  try {
+    const lines = readFileSync(resolve(targetDir, relPath), "utf8").split(/\r?\n/);
+    if (line < 1 || line > lines.length) return null;
+    return lines[line - 1] ?? "";
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validate one AI finding against the real checkout.
+ * A finding survives only when the file is inside the scan root and the cited
+ * line exists. An evidence string that does not appear on that line downgrades
+ * the result to `potential` instead of being trusted.
+ */
+export function validateAiFinding(
+  raw: any,
+  targetDir: string,
+  model: string,
+): { finding: NormalizedFinding | null; reason: string | null } {
+  const file = typeof raw?.file === "string" ? raw.file : "";
+  const line = Number(raw?.line);
+  if (!file) return { finding: null, reason: "missing file" };
+  const relPath = toRelativePath(targetDir, file);
+  if (!relPath) return { finding: null, reason: "path outside the repository" };
+  if (!Number.isFinite(line) || line < 1) return { finding: null, reason: "missing line number" };
+  const actual = lineAt(targetDir, relPath, line);
+  if (actual === null) return { finding: null, reason: "line does not exist" };
+
+  const severity = ["critical", "high", "medium", "low", "info"].includes(String(raw?.severity))
+    ? (String(raw.severity) as NormalizedFinding["severity"])
+    : "medium";
+  const confidence = ["high", "medium", "low"].includes(String(raw?.confidence))
+    ? (String(raw.confidence) as NormalizedFinding["confidence"])
+    : "low";
+
+  const cited = typeof raw?.evidence === "string" ? raw.evidence.trim() : "";
+  const evidenceMatches = cited.length > 0 && actual.toLowerCase().includes(cited.toLowerCase().slice(0, 80));
+
+  const finding = buildFinding({
+    source: "ai",
+    tool: `gemini:${model}`,
+    toolVersion: null,
+    toolRuleId: null,
+    targetDir,
+    file: relPath,
+    line,
+    severity,
+    confidence: evidenceMatches ? confidence : "low",
+    cwe: Array.isArray(raw?.cwe) ? raw.cwe.map(String).filter((value: string) => /^CWE-\d+$/.test(value)) : [],
+    title: String(raw?.title ?? "AI security finding").slice(0, 200),
+    description: String(raw?.description ?? "").slice(0, 2000),
+    remediation: typeof raw?.remediation === "string" ? raw.remediation : null,
+    raw: { model, evidenceMatches },
+  });
+  if (!finding) return { finding: null, reason: "normalization failed" };
+  if (!evidenceMatches) finding.validation = "potential";
+  return { finding, reason: null };
+}
+
+/** Default transport: one Gemini request through the existing provider transport. */
+export function createGeminiTransport(): AiTransport {
+  return async ({ system, user }) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) throw new Error("GEMINI_API_KEY is not set; hybrid AI analysis cannot run");
+    const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+    const result = await sendProviderRequest({
+      provider: "gemini",
+      model,
+      system,
+      user,
+      phase: "review",
+      signal: AbortSignal.timeout(180_000),
+      idleTimeoutMs: 60_000,
+      streaming: false,
+    });
+    return result.text;
+  };
+}
+
+function architecturePrompt(index: RepositoryContextIndex): string {
+  return [
+    "Repository map (no source code yet):",
+    `languages: ${index.languages.join(", ") || "unknown"}`,
+    `frameworks: ${index.frameworks.join(", ") || "unknown"}`,
+    `files indexed: ${index.totals.scanned}`,
+    `entry points: ${index.entryPoints.slice(0, 60).join(", ") || "none detected"}`,
+    `config files: ${index.configFiles.slice(0, 40).join(", ") || "none"}`,
+    "",
+    "Describe the architecture and the security boundaries. Reply as JSON:",
+    '{"summary":"...","trustBoundaries":["..."],"sensitiveOperations":["..."]}',
+  ].join("\n");
+}
+
+function modulePrompt(batch: ContextBatch, architecture: AiArchitecture | null): string {
+  return [
+    architecture ? `Architecture summary: ${architecture.summary}` : "Architecture summary: not available.",
+    architecture ? `Trust boundaries: ${architecture.trustBoundaries.join("; ")}` : "",
+    "Review this module for exploitable vulnerabilities, including cross-file risks you can infer from these files.",
+    "Also report security gaps that deterministic rules usually miss: authorization checks, tenant isolation, business logic, and state changes without guard.",
+    `Files: ${batch.files.join(", ")}`,
+    "",
+    batch.content,
+  ].filter(Boolean).join("\n");
+}
+
+function investigationPrompt(
+  localFindings: NormalizedFinding[],
+  batch: ContextBatch,
+  architecture: AiArchitecture | null,
+): string {
+  const list = localFindings.slice(0, 25).map((finding) =>
+    `- ${finding.provenance[0]?.tool ?? "scanner"} ${finding.file}:${finding.line} ${finding.title}`,
+  );
+  return [
+    architecture ? `Architecture summary: ${architecture.summary}` : "",
+    "Local scanners reported these findings:",
+    list.join("\n") || "- none",
+    "",
+    "For each finding decide: confirmed (real exploit path shown below), uncertain, or false_positive, with a short reason.",
+    "Also report any additional vulnerability in the same code path.",
+    'Reply as JSON: {"assessments":[{"file":"...","line":1,"assessment":"confirmed|uncertain|false_positive","reason":"..."}],"findings":[...]}',
+    "",
+    `Files: ${batch.files.join(", ")}`,
+    batch.content,
+  ].filter(Boolean).join("\n");
+}
+
+export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnalysisResult> {
+  const model = options.model ?? process.env.GEMINI_MODEL?.trim() ?? DEFAULT_GEMINI_MODEL;
+  const result: AiAnalysisResult = {
+    status: "skipped",
+    model,
+    architecture: null,
+    findings: [],
+    assessments: [],
+    stages: [],
+    transmitted: [],
+    droppedFindings: [],
+    error: null,
+  };
+
+  if (!options.consent) {
+    result.error = "AI analysis requires explicit authorization for source-code transmission";
+    return result;
+  }
+
+  const transport = options.transport ?? createGeminiTransport();
+  const index = buildRepositoryContextIndex(options.targetDir);
+  const batches = planContextBatches(index, { maxBatches: options.maxBatches ?? 12 });
+  const progress = options.onProgress ?? (() => {});
+
+  const recordTransmission = (files: string[]) => {
+    for (const file of files) {
+      const entry = index.files.find((candidate) => candidate.path === file);
+      result.transmitted.push({ file, bytes: entry?.bytes ?? 0 });
+    }
+  };
+
+  // ── Stage A/B: architecture ───────────────────────────────────────────────
+  progress(`architecture analysis over ${index.totals.scanned} indexed file(s)`);
+  const architectureFiles: string[] = [];
+  try {
+    const text = await transport({ system: SYSTEM_PROMPT, user: architecturePrompt(index), stage: "architecture" });
+    const parsed = parseJsonObject(text);
+    if (parsed) {
+      result.architecture = {
+        summary: String(parsed.summary ?? "").slice(0, 2000),
+        trustBoundaries: Array.isArray(parsed.trustBoundaries) ? parsed.trustBoundaries.map(String).slice(0, 20) : [],
+        sensitiveOperations: Array.isArray(parsed.sensitiveOperations) ? parsed.sensitiveOperations.map(String).slice(0, 20) : [],
+      };
+      result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
+    } else {
+      result.stages.push({ id: "ai:architecture", stage: "architecture", status: "failed", findings: 0, error: "response was not valid JSON", files: architectureFiles });
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    result.stages.push({ id: "ai:architecture", stage: "architecture", status: "failed", findings: 0, error: message, files: architectureFiles });
+    result.error = message;
+    // A failed architecture stage does not stop module review, but it does
+    // mean the whole analysis cannot be reported as clean.
+    if (/GEMINI_API_KEY|missing|unauthorized|401|403/i.test(message)) {
+      result.status = "failed";
+      return result;
+    }
+  }
+
+  const collect = (parsed: any, stageId: string, stage: AiStage, files: string[]) => {
+    const rawFindings = Array.isArray(parsed?.findings) ? parsed.findings : [];
+    let accepted = 0;
+    for (const raw of rawFindings) {
+      const { finding, reason } = validateAiFinding(raw, options.targetDir, model);
+      if (finding) {
+        result.findings.push(finding);
+        accepted += 1;
+      } else {
+        result.droppedFindings.push({
+          file: String(raw?.file ?? ""),
+          line: Number(raw?.line ?? 0),
+          reason: reason ?? "invalid",
+        });
+      }
+    }
+    result.stages.push({ id: stageId, stage, status: "completed", findings: accepted, error: null, files });
+  };
+
+  const reviewBatch = async (batch: ContextBatch, stage: AiStage, user: string, stageId: string) => {
+    progress(`${stageId} (${batch.files.length} file(s))`);
+    try {
+      const text = await transport({ system: SYSTEM_PROMPT, user, stage });
+      recordTransmission(batch.files);
+      const parsed = parseJsonObject(text);
+      if (!parsed) {
+        result.stages.push({ id: stageId, stage, status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
+        return;
+      }
+      collect(parsed, stageId, stage, batch.files);
+    } catch (error) {
+      result.stages.push({
+        id: stageId,
+        stage,
+        status: "failed",
+        findings: 0,
+        error: error instanceof Error ? error.message : String(error),
+        files: batch.files,
+      });
+    }
+  };
+
+  // ── Stage C/F: module review with gap discovery ───────────────────────────
+  for (const batch of batches) {
+    await reviewBatch(batch, "module", modulePrompt(batch, result.architecture), `ai:${batch.id}`);
+  }
+
+  // ── Stage D/E: investigate local scanner findings ─────────────────────────
+  const localFindings = (options.localFindings ?? []).filter((finding) => finding.source !== "ai");
+  if (localFindings.length > 0) {
+    const related = new Set(localFindings.map((finding) => finding.file));
+    const investigationFiles = index.files.filter((file) => related.has(file.path));
+    if (investigationFiles.length > 0) {
+      const [batch] = planContextBatches(
+        { ...index, files: investigationFiles },
+        { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 2 },
+      );
+      if (batch) {
+        try {
+          const text = await transport({
+            system: SYSTEM_PROMPT,
+            user: investigationPrompt(localFindings, batch, result.architecture),
+            stage: "investigation",
+          });
+          recordTransmission(batch.files);
+          const parsed = parseJsonObject(text);
+          if (parsed) {
+            const assessments = Array.isArray(parsed.assessments) ? parsed.assessments : [];
+            for (const item of assessments) {
+              const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
+              if (!file) continue;
+              result.assessments.push({
+                fingerprint: "",
+                file,
+                line: Number(item?.line ?? 0),
+                assessment: `${String(item?.assessment ?? "unknown")}: ${String(item?.reason ?? "").slice(0, 300)}`,
+              });
+            }
+            collect(parsed, "ai:investigation", "investigation", batch.files);
+          } else {
+            result.stages.push({ id: "ai:investigation", stage: "investigation", status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
+          }
+        } catch (error) {
+          result.stages.push({
+            id: "ai:investigation",
+            stage: "investigation",
+            status: "failed",
+            findings: 0,
+            error: error instanceof Error ? error.message : String(error),
+            files: batch.files,
+          });
+        }
+      }
+    }
+  }
+
+  const failed = result.stages.filter((stage) => stage.status === "failed");
+  const completed = result.stages.filter((stage) => stage.status === "completed");
+  result.status = completed.length === 0 ? "failed" : failed.length > 0 ? "partial" : "completed";
+  if (failed.length > 0 && !result.error) result.error = failed[0].error;
+  return result;
+}

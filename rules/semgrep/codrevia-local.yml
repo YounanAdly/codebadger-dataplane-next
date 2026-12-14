@@ -1,0 +1,33 @@
+rules:
+  - id: codrevia-eval-dynamic-input
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Dynamic code evaluation (eval) can run attacker-controlled code.
+    metadata:
+      cwe: ["CWE-95"]
+      owasp: ["A03:2025"]
+      confidence: HIGH
+    pattern: eval($X)
+
+  - id: codrevia-child-process-shell-string
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Shell command string passed to exec; use execFile with an argument array.
+    metadata:
+      cwe: ["CWE-78"]
+      owasp: ["A03:2025"]
+      confidence: MEDIUM
+    pattern-either:
+      - pattern: child_process.exec($CMD)
+      - pattern: require("child_process").exec($CMD)
+      - pattern: require('child_process').exec($CMD)
+
+  - id: codrevia-innerhtml-from-variable
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Raw HTML assigned to innerHTML without sanitization.
+    metadata:
+      cwe: ["CWE-79"]
+      owasp: ["A03:2025"]
+      confidence: MEDIUM
+    pattern: $EL.innerHTML = $VALUE

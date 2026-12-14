@@ -1,0 +1,936 @@
+{
+  "schema": "codrevia.rule-baseline.v2",
+  "generatedAt": "2026-12-14T10:09:51.215Z",
+  "repository": "codebadger-dataplane-next",
+  "commit": "unknown",
+  "counts": {
+    "modularRules": 177,
+    "legacyRules": 13,
+    "legacySecurityRules": 2,
+    "manifestRules": 10,
+    "totalDeterministicChecks": 200,
+    "instructionFiles": 144
+  },
+  "modular": {
+    "files": {
+      "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts": {
+        "sha256": "6698eac08bff072593497bb3c781ae648ae2e5bafd6c2a3d3f9992877a3ee627",
+        "bytes": 83711
+      },
+      "src/lib/reviewer-core/security-rules/auth-api-server.ts": {
+        "sha256": "087e8d26f6622ec7e5e94b283657127ba58c284c55028433155efd2cec782d81",
+        "bytes": 85335
+      },
+      "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts": {
+        "sha256": "29645f18e071cb5734935bfad49d42dc599838c5815a011ddc1ae7217b67ec29",
+        "bytes": 87458
+      },
+      "src/lib/reviewer-core/security-rules/types.ts": {
+        "sha256": "53c6fd03c52fc5c5f1041e6051c720a04b85590524efd9a9951bda492050675f",
+        "bytes": 15505
+      }
+    },
+    "ruleIds": [
+      {
+        "id": "sec-secret-private-key",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-aws-access-key",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-github-token",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-provider-api-key",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-registry-messaging-token",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-azure-connection-string",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-gcp-service-account",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-db-connection-uri",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-basic-auth-header-or-url",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-hardcoded-credential",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-jwt-hardcoded-key",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-nextjs-public-secret-env",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-env-file-committed",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-sensitive-logging",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-secret-url-query-token",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-js-template",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-js-concat",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-prisma-raw-unsafe",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-python-format",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-java-concat",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-kotlin-concat",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-dotnet-raw",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-php-concat",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-go-fmt",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-ruby-interp",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-rust-format",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-sqli-order-by-dynamic",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-nosqli-mongo-where",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-cmdi-js-exec",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-cmdi-python-shell",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-cmdi-php-exec",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-cmdi-go-java-ruby",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-dotnet-process-shell",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-codei-js-eval",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-js-settimeout-string",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-codei-python-eval",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-php-eval-preg",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-ruby-eval-send",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-ssti-template",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-proto-pollution",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-ldap",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-xpath",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-header-crlf",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-spring-spel-jndi",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-log-forging",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-injection-smtp-header",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-react-dangerous-html",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-dom-sink",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-angular-bypass",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-vue-vhtml",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-template-raw",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-go-text-template-html",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-dotnet-html-raw",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-django-mark-safe",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-postmessage-origin",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-postmessage-wildcard-target",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-open-redirect",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-javascript-protocol-url",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-csp-unsafe",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-clickjacking-frame",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-xss-target-blank-noopener",
+        "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
+      },
+      {
+        "id": "sec-jwt-verify-bypass",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-jwt-missing-algorithms",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-cookie-insecure-flags",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-csrf-disabled",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-spoofable-identity-header",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-timing-or-loose-secret-compare",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-browser-token-storage",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-oauth-missing-state",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-oauth-implicit-flow",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-plaintext-password-compare",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-password-reset-weak-token",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-session-fixation",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-saml-signature-disabled",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-permit-all-sensitive",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-idor-unscoped-delete-update",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-client-role-override",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-django-allowany-sensitive",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-nextjs-middleware-bypass",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-rails-skip-auth",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-spring-security-permit-any",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-cors-wildcard-credentials",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-mass-assignment",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-api-graphql-introspection",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-api-graphql-no-depth-limit",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-redos-dynamic-regex",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-info-stack-or-debug-exposure",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-api-unbounded-body-limit",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-api-sensitive-object-exposure",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-api-webhook-missing-sig-verify",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-api-jwt-query-param-accepted",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-ssrf-outbound-request",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-ssrf-metadata-endpoint",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-ssrf-headless-browser-url",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-path-traversal",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-file-zip-slip",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-file-php-lfi-rfi",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-file-unsafe-temp-file",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-file-world-writable-chmod",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-file-upload-original-filename",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-file-express-static-root",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-deser-python-pickle-yaml",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-deser-php-java-dotnet-ruby",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-deser-js-unsafe-lib",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-deser-java-snakeyaml-xstream",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-deser-python-torch-joblib",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-xxe-xml-parser",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-xml-python-stdlib-parser",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-xml-xslt-untrusted",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-deser-dotnet-json-typename",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-biz-client-trusted-price",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-biz-fail-open-auth-catch",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-biz-non-atomic-balance-check",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-biz-prototype-unsafe-object-assign",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-biz-unsafe-integer-money",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-biz-empty-catch-security",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-tls-node-disabled",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-tls-python-disabled",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-tls-go-disabled",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-tls-dotnet-php-disabled",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-tls-weak-protocol-version",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-crypto-weak-hash",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-crypto-weak-cipher",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-crypto-insecure-random",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-crypto-hardcoded-iv",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-crypto-weak-rsa-keysize",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-crypto-low-kdf-iterations",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-tls-cleartext-http-auth-endpoint",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-supply-chain-npm-script",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-supply-chain-sri-missing-cdn",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-supply-chain-pip-insecure-index",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-supply-chain-curl-pipe-shell",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-cicd-gha-script-injection",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-cicd-gha-permissions-or-prt",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-cicd-unpinned-third-party-action",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-cicd-gitlab-unsafe-script",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-docker-insecure-config",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-docker-compose-privileged",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-k8s-privileged-pod",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-k8s-dangerous-capabilities",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-k8s-rbac-wildcard-clusterrole",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-k8s-hostpath-sensitive-mount",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-k8s-automount-sa-token",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-iac-cloud-overpermissive",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-iac-unencrypted-storage",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-iac-public-database-exposure",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-iac-s3-public-access-block-disabled",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-iac-imdsv1-allowed",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-iac-nginx-server-tokens-or-autoindex",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-rls-disabled-or-public-grant",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-sql-dynamic-exec",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-security-definer-search-path",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-sslmode-disable",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-rls-permissive-always-true",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-mysql-local-infile",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-db-redis-no-auth-public-bind",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-ios-ats-bypass",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-android-webview-unsafe",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-plaintext-secret-storage",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-android-mutable-pending-intent",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-android-manifest-debug-backup",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-android-exported-component",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mobile-ios-weak-keychain-accessibility",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-llm-unsafe-output-execution",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-llm-system-prompt-injection",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-llm-sql-output-execution",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-llm-excessive-agency-unrestricted-tool",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-llm-system-prompt-secret-leak",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-llm-rag-unscoped-vector-query",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-c-unbounded-string-copy",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-c-format-string",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-c-scanf-unbounded",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-c-command-system-popen",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-c-integer-overflow-alloc",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-c-use-after-free-free-not-nulled",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-rust-unsafe-raw-ptr",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      },
+      {
+        "id": "sec-mem-go-unsafe-pointer",
+        "file": "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts"
+      }
+    ]
+  },
+  "legacy": {
+    "file": "src/lib/reviewer-core/rules-scanner.ts",
+    "sha256": "36a4567aa45b73d491372ee4601d5ca18b47bfb46bb3b9eece88b73d7fba4b6f",
+    "ruleIds": [
+      "ng-input-decorator",
+      "ng-output-decorator",
+      "ng-viewchild-decorator",
+      "ng-module",
+      "ng-if-for",
+      "console-error",
+      "alert-call",
+      "httpclient-in-component",
+      "inline-endpoint",
+      "destroy-subject",
+      "constructor-di",
+      "dart-tls-bypass",
+      "android-cleartext-traffic"
+    ],
+    "securityRuleIds": [
+      "dart-tls-bypass",
+      "android-cleartext-traffic"
+    ]
+  },
+  "manifest": {
+    "file": "src/lib/reviewer-core/manifest-scanner.ts",
+    "sha256": "0026e1bed22a324b94f33a1817fb798f9ae48c9b1a5d1004f835df3127094782",
+    "ruleIds": [
+      "dep-npm-missing-lockfile",
+      "dep-unpinned-wildcard",
+      "dep-insecure-http-url",
+      "dep-pip-insecure-index",
+      "dep-pip-unpinned-package",
+      "dep-npmrc-insecure-tls",
+      "dep-composer-insecure",
+      "dep-gemfile-insecure-source",
+      "dep-maven-http-repo",
+      "dep-cargo-unpinned-wildcard"
+    ]
+  },
+  "instructionFiles": {
+    ".github/instructions/android/compose/accessibility.instructions.md": "49a91f43196ee9f62a43f6795b76905910acd8643c6f4d3a27304724eba17cf0",
+    ".github/instructions/android/compose/navigation.instructions.md": "0b498947ca0cf1b14867448383f40e6c62e2066637d86c132fe991a6cd33af0a",
+    ".github/instructions/android/compose/performance.instructions.md": "2adc6cd22799f79e53099f84afd28cb6f334d6002d1ea69d04bd5dcba19160ca",
+    ".github/instructions/android/compose/state-management.instructions.md": "332e49ad7ca09cb6895991f98f4bf752695031dbf4940eef954eb6e19dec6756",
+    ".github/instructions/android/compose/styling-themes.instructions.md": "c999dc4a7c84460ab2971d891808a6dce57ff90f84890784a008a84702eb12d7",
+    ".github/instructions/android/compose/ui.instructions.md": "6aa8557b681d9d3844c0a7f904fe93336d39e8001e0273cf9a65889b450bb4cc",
+    ".github/instructions/android/kotlin/architecture.instructions.md": "81219812b0588cbfbd13b877ee861539fe01356544a818ac236a2a64593e5ddb",
+    ".github/instructions/android/kotlin/coroutines.instructions.md": "5e4e8a6cb863e1252fd6390cbfcbe1f6da0a937c6a6b20d7f85b0604cd3fd330",
+    ".github/instructions/android/kotlin/dependencies.instructions.md": "6196e9746a666f1ceefbf401265ead2d9781020dee870b6075eb645399b8fecc",
+    ".github/instructions/android/kotlin/error-handling.instructions.md": "2bfb485d35976fd7736e8b024f4e12983d893d44ea71041c29ed3c654ebd203f",
+    ".github/instructions/android/kotlin/kotlin.instructions.md": "8cd0abfe67251f4845f3b19f5c7b13edc98df9258fe49c89a6f056b17a6766af",
+    ".github/instructions/android/kotlin/networking.instructions.md": "60e0c77f404c34b32c03adc45da4f4ae7def3ca7c5c7a37b06400ec14be9122f",
+    ".github/instructions/android/kotlin/performance.instructions.md": "d9f62d489437aa2bb16dcc0435383366af02a6701237f259832b13249154d8af",
+    ".github/instructions/android/kotlin/testing.instructions.md": "323729d1e462794c2edabe9183e1edb512fb8935df6e0eb5db942a9a689185a8",
+    ".github/instructions/android/localization.instructions.md": "73e0205c3ba80caf4c42b516a598bce114e7da45ae517319554399ec7e65d05b",
+    ".github/instructions/android/security.instructions.md": "f8504638e14651b9a6c1a23b8846ddfd08676bfeb0b65c7d2aababc3760c278f",
+    ".github/instructions/android/xml/accessibility.instructions.md": "5da6f78982882848ad762a9423ac191dd595fd29cc104fff6e319b605ece667d",
+    ".github/instructions/android/xml/layouts.instructions.md": "5568be07cc910fc8cf0d22a94031e7337b39898774a3666ac9f9275cae697512",
+    ".github/instructions/android/xml/navigation.instructions.md": "55f5c8a9b2135240b60cee01df9292ecaf3c8d49532fa2d6f306933378ee9882",
+    ".github/instructions/android/xml/styling-themes.instructions.md": "9d173ec1c67285ee00916fd4a6bd50d3a972ef40d2e61099907374cb9ba397ef",
+    ".github/instructions/android/xml/views.instructions.md": "1d7711e94b736b0d0cd770e765c5e1d955928efc04dcaeafa71473e4a465682f",
+    ".github/instructions/angular/accessibility.instructions.md": "89424f1d046aed6ea9f891f81f0ebb9236d2b4a842ba822d93cf1ce6166f3368",
+    ".github/instructions/angular/api-calls.instructions.md": "9024cba18d456622d0b7b362bb9c072f5480b5a6a9565368fe0a84ded142c4bb",
+    ".github/instructions/angular/auth.instructions.md": "909e912baad863e356b6540612fc2f5b600ad5f59ace7d91462b9bd779aeca62",
+    ".github/instructions/angular/error-handling.instructions.md": "1a6f288152ab6bcaf9ed1aa3ebc651fc968c0a7095ed4881c3223adfd96e8ce9",
+    ".github/instructions/angular/formly-forms.instructions.md": "3895590f76fbba8c0d80bfe2846e5683a35849756cc060f698d53fa456ae5858",
+    ".github/instructions/angular/i18n.instructions.md": "09c9dcfac06e6e326581f902aa0d87e313fe87d0b4532b7ee373512648cecfaa",
+    ".github/instructions/angular/security.instructions.md": "0f8047ee1be9398930699a6474115bb02e8e475f71cb7cddfc17c5647e8fd12f",
+    ".github/instructions/angular/shared-reuse.instructions.md": "2c95c058377ad623bb24246cb81dd3e23e3dc2baed9300445a17bffc84ef26d3",
+    ".github/instructions/angular/styling-themes.instructions.md": "077f314d595dcd8a95d5c63bc1135ba1146cfcd6471e06c88061e87a68d75b57",
+    ".github/instructions/cpp/security.instructions.md": "31615b56c49c45edae8d7513180e1e93cf5b114ce206a604eee3c398190c091f",
+    ".github/instructions/devops/cicd-supply-chain.instructions.md": "15e1380b7c72fac721693cf0b0002144bde9bf89724fa6b5ef33291015120198",
+    ".github/instructions/devops/containers-k8s.instructions.md": "2e3b70640eb3189e8df184db23c203493fe5a1b65f844ecc01de8a645de65e06",
+    ".github/instructions/devops/iac-cloud.instructions.md": "185de45e4e81a11763c08fad54022459da565ab64bb6aa0eeec4b0265e8019c2",
+    ".github/instructions/dotnet/aspnet.instructions.md": "cf335ea0a777892055d04036ef065eaf8dac79a696021f88be521e2e5299f3d8",
+    ".github/instructions/dotnet/csharp.instructions.md": "16bb8766b3f0513466483c562f3ccdc62d152b94db4cbb535f63961e795dcab4",
+    ".github/instructions/dotnet/security.instructions.md": "ad4d44efb027faf436714a326f874a99da3f67aeeb09512f41cd8bd31f52e93c",
+    ".github/instructions/dotnet/testing.instructions.md": "d802847fc6d5a4e511dab4b4d1d5bf61d961050fdcade4d48c748d1cf0b7c083",
+    ".github/instructions/flutter/accessibility.instructions.md": "6c81dbe95787ba555c4926a961985ccce58f887a27d0660accb8c4bd19b101d7",
+    ".github/instructions/flutter/api-calls.instructions.md": "0bd0c1bed5fea07bed771920009fbb9a10a4135e897345bf325331468dd7703e",
+    ".github/instructions/flutter/architecture.instructions.md": "0f97962e23727df49e9af0cf1667fe10f6c5f4b7132465d10552ea54d9dd57fc",
+    ".github/instructions/flutter/async.instructions.md": "0b72f8fff933ffdae8d5d4269d6f00614fef7d0ba99eabeb2fa5e1671bd8a72e",
+    ".github/instructions/flutter/dart.instructions.md": "a4d28df330870b8ce5af123c76363acd7a2b6edc9846ecafdb8e67f88290f98a",
+    ".github/instructions/flutter/dependencies.instructions.md": "92e9f1e08f7cbad44c65387d4386ef06616f7955b15ef0a82053a38174224ddd",
+    ".github/instructions/flutter/error-handling.instructions.md": "faa7d63927f1299f9ad7f0ee1320e01feab284c726e153d2f8f6991cf9c564c9",
+    ".github/instructions/flutter/localization.instructions.md": "043e995cec8ee700002175995bf62f066b1c450b510af60954c330a93999cdfb",
+    ".github/instructions/flutter/navigation.instructions.md": "bfb7b45fac0564570747c67a2ed012cafa30e3cbfb1cda4ab40a5bf01e13bb38",
+    ".github/instructions/flutter/performance.instructions.md": "0be3522debb2cde8b4c4f1bc26da2dd8bd277a542c0814725cec32c4d229de7a",
+    ".github/instructions/flutter/platform-integration.instructions.md": "056e8bcee76b1283383122f6dbaefa440ed52fc8e4be3980f1591cc9030381f4",
+    ".github/instructions/flutter/security.instructions.md": "e9b00aefb18d2541b02036c93e66b33b3d6c0eaf1ef7a60ba509856608735c06",
+    ".github/instructions/flutter/state-management.instructions.md": "f00f424ffda8d125b2964a21a837424e56a75505665ca0bc8bf4b1f8a39a6862",
+    ".github/instructions/flutter/styling-themes.instructions.md": "76f4d482241a23a724651738b87b39f099048eaf8251b5d4f5f2eb77fd592ba8",
+    ".github/instructions/flutter/testing.instructions.md": "2633ce4b95a0e848c0afb3376cc7e57aae1bcc869da00a24342ae861b8678da1",
+    ".github/instructions/flutter/widgets.instructions.md": "70a5a70674b4883e67ab3c9619d80e1ef8fb9cae291d22f4dd43dc11b066a60a",
+    ".github/instructions/go/concurrency.instructions.md": "c63bdc8bf87c26058f50156c9055232665af5f759f490c11c90c173df8a7fe13",
+    ".github/instructions/go/go.instructions.md": "8a6affdd62368b363bed0871936aac0f91351e815274592a43de8299f894e46a",
+    ".github/instructions/go/http-services.instructions.md": "c96b97df5c026061331436a74a636f2bd7eed2d2db75f59efae60148b5d90058",
+    ".github/instructions/go/security.instructions.md": "26e4c45885644ca317f99cadcedc4d5ccd1bcb98320d4e62790bb362e5c17408",
+    ".github/instructions/go/testing.instructions.md": "f2c95de1134075d20e3474eeaaad369c0b45a331140283a18fed2e4d539ce478",
+    ".github/instructions/ios/localization.instructions.md": "710f9bac98969281541686333f42b8468d5a67392b3be291e47823da364900df",
+    ".github/instructions/ios/security.instructions.md": "e11b8411495d22f9ed6d15395fee1292480211c4b2245ff30dfce8adb47c2c60",
+    ".github/instructions/ios/swift/architecture.instructions.md": "b46940eaa1ba7501ff945c9e838183af94db65305bca4105f4ab356542cd5e4e",
+    ".github/instructions/ios/swift/concurrency.instructions.md": "50be4447dbbde7cd28b8fb4d9bec7b66d4b8f36e84d833aaf7b7a3ee726b89f9",
+    ".github/instructions/ios/swift/dependencies.instructions.md": "0331e2440ef24447332c05e70d103a14871e947b079d775995a2fd9d89f02cd8",
+    ".github/instructions/ios/swift/error-handling.instructions.md": "3ed388c090c24ab86b623d0170b9b9e7569df10d3f37ac6dbe357909f206c818",
+    ".github/instructions/ios/swift/memory-management.instructions.md": "e7d83ba7c29cf48cb07d8348e6a9f20cf0d5611d3f1011bc822e43623081376a",
+    ".github/instructions/ios/swift/networking.instructions.md": "461fd28c8e2a41cb156827d380a122275682b8a35355de8e456f1ceef84acacb",
+    ".github/instructions/ios/swift/performance.instructions.md": "64d33f0a508498f32ef8c6c21ed236eb7e10d586e1e5efa4930d3cb143a8b70a",
+    ".github/instructions/ios/swift/swift.instructions.md": "c45911eb324c2963708eec67749f533252400e430ccc7b0aa9673ff3af24fa66",
+    ".github/instructions/ios/swift/testing.instructions.md": "184d8de232f8b3fd9fd9254f94364a72ec602cd0a7f96ed6784d8c79cf8b9344",
+    ".github/instructions/ios/swiftui/accessibility.instructions.md": "a76da0e4e5ebe76d8649156711b2bdb806b8c659fc34c1514ceeafed363a1040",
+    ".github/instructions/ios/swiftui/navigation.instructions.md": "b119b4bd9672ad9d80f0b27ad933c10196461bc9dd0e24c65572fbaeafafa7e5",
+    ".github/instructions/ios/swiftui/state-management.instructions.md": "3e984f09fca865df299b9e53b7cf7150c7de98181ad4d37c8a1d4a71707b1ae6",
+    ".github/instructions/ios/swiftui/styling-themes.instructions.md": "ac9747a2e7f8d5e6b0596f91cedacc251fb7bb40ec7855fd09774746bbc9bb1c",
+    ".github/instructions/ios/swiftui/views.instructions.md": "70878125a1b4acdd68fc60686fe10599d687d232c348da8018f0b3a4a99a7901",
+    ".github/instructions/ios/uikit/accessibility.instructions.md": "741e9e29b067ddd3b82740ed4c1d5f419f63b1e548b305a88bd3b14d5d8287bb",
+    ".github/instructions/ios/uikit/navigation.instructions.md": "eab4c520d2f29266ff76e3f1649fb3c2adde9c471c058e6682f5729cf3be62e4",
+    ".github/instructions/ios/uikit/styling-themes.instructions.md": "57c16b2255c96a098ac85b9d2b8b799565ad2c7d54377f309fdc565b3aad7352",
+    ".github/instructions/ios/uikit/view-controllers.instructions.md": "8c788dff6d50b407732b9b9feb4033a11ea204db1ae6456387189548bf8bd583",
+    ".github/instructions/ios/uikit/views.instructions.md": "71e107f4e1a5c5e35ccd9419bea2164177e86afbb8543b0f0f6490c823b78232",
+    ".github/instructions/java/java.instructions.md": "1b37d1687e3ca4dcca8b80563323929fd6c09c194804acd7c05551c7ddc963b7",
+    ".github/instructions/java/security.instructions.md": "4299b73974e486abff8ee540f9558678a5ef6fede4218c57c1cb76cda589866e",
+    ".github/instructions/java/spring.instructions.md": "0a920a2ffc9023f06a0f6268b26d7611df00ca050411dd74d68f6535425f2404",
+    ".github/instructions/java/testing.instructions.md": "b82d3951386eef856a8d41de83d49df81f6f6d7b513f9acfccbe90f1c837409e",
+    ".github/instructions/kotlin/security.instructions.md": "a28df4dca0fab34f337cdc3aebd316e8e721e7950ad3f7afedd03710dc13e94c",
+    ".github/instructions/nextjs/data.instructions.md": "7bbb1f83abdf7810e94c6dc18751a5dda1029b7ec4e88934d57124b4e64010a8",
+    ".github/instructions/nextjs/nextjs.instructions.md": "56fe7c85e9bebfc0ac07d33513555deb71442546cc4e525c10b097d1b26d901b",
+    ".github/instructions/nextjs/security.instructions.md": "81cb9a8b2b623cb6863fb16b7bda45282558904c6669e5b5d79e4f3e354b1f89",
+    ".github/instructions/nodejs/api-server.instructions.md": "9484492d211b24d0a95f4c7708ee74ae422b4023599e4e29ebd296d038997ec5",
+    ".github/instructions/nodejs/nodejs.instructions.md": "55764a710e218899e5214e41867f35199837213a125011245da6eeb6bdac5dcb",
+    ".github/instructions/nodejs/security.instructions.md": "7f28cbd35bc28c445830821f5282cf9bbc0eddff7db0b1e50551a933ad744c55",
+    ".github/instructions/php/frameworks.instructions.md": "e6c75c270e2ef9b924bb17bfc2f55eb7b2feaf0b19bb4c65cc50c176ca96fc92",
+    ".github/instructions/php/php.instructions.md": "79037734911a1b72fe418a2389b10c0ee0771b31380db4760292c2ad69636470",
+    ".github/instructions/php/security.instructions.md": "ae776728bfe40456c5c5d100d01dee937cced58497270f3c4d44f4ceb74c09de",
+    ".github/instructions/php/testing.instructions.md": "74f3d2f3865f3391335f2a6d8dce63552d9d040e593d761c929784c3bdc9fcf1",
+    ".github/instructions/python/async-python.instructions.md": "b9d5896ef72aec24b32bc5c18c1525b3692f7ffeee24e65106911cc4bfc1152d",
+    ".github/instructions/python/python.instructions.md": "4d19f4c831073edadeda6625a77fcd290029996008cc79ba4e18682265d369e4",
+    ".github/instructions/python/security.instructions.md": "e680c96ba2eb8b76c6ee0171e4285e539837b950a420d6c28c9face570ba9121",
+    ".github/instructions/python/testing.instructions.md": "6ef7e02303ec3cd972f7139617625b8763adeb591c5fe8437a4e47c7e011dab8",
+    ".github/instructions/python/web.instructions.md": "47046c3a429ca7b1d7b6fef8978c879fbdd45b8e4c1033345af39c827ab68104",
+    ".github/instructions/react-native/security.instructions.md": "a2f1a33e96438a31edfd38c8d12f3c4e9a631f2a8ab669ce0d76a2d564b895a2",
+    ".github/instructions/react/performance.instructions.md": "d70cd7f1fa219fe06cf219158268aa7ad906d7e59b5c7669c14b57436b58fecf",
+    ".github/instructions/react/react.instructions.md": "aa7fa47170f67ef9cdc5b36232ba31ca1ba09554ecdff5dcc9320367c967e9f0",
+    ".github/instructions/react/security.instructions.md": "650d4e36ed759b4ea103444d32724ffeaaf1b8f8a92f2d0eba9acef943e8331d",
+    ".github/instructions/react/state-management.instructions.md": "c519b20de384c6e527323a49290d5e2de67b404f5b4abdd20b261610b08cb8d9",
+    ".github/instructions/react/testing.instructions.md": "cff5f4fbd9cbd049fa384fef628ca03e02625dd698935e46ca42ec5eb61be113",
+    ".github/instructions/ruby/rails.instructions.md": "768d7ffb68023e344dfa5969509c58019839d8e6b71b289c4a0f2d80340fd9d9",
+    ".github/instructions/ruby/ruby.instructions.md": "5621108cc8b0c4a113a7f1b732b5f6c8b245acffb8ad52708031da65d983dfa4",
+    ".github/instructions/ruby/security.instructions.md": "ddcfc0bb206e72b63559c36dcb022ce034e08931bb0a829f95af80f614c75d6b",
+    ".github/instructions/ruby/testing.instructions.md": "29493898e6f8c4f359539b4bfaed65a25ebaf7f55aa38757982d06ceffef56c6",
+    ".github/instructions/rust/security.instructions.md": "9a1b4d8a0edcb2cfab923cd4efbd78b18ce615f67374bf276a8208eeaeaf7d2f",
+    ".github/instructions/sql/security.instructions.md": "ccb0cf1121c2ebdb49faa447d8a86fa7773512b8c0dc81137b8157e1a302d222",
+    ".github/instructions/vue/security.instructions.md": "ab0c487f06e75ece911759d9bf6f49c97a92ccd842b60475275069b62a664fce",
+    ".github/instructions/vue/state-management.instructions.md": "fdb9c9a49b645b249da64262dac974aed798a37e5de8b036afc68c125c5cdb66",
+    ".github/instructions/vue/testing.instructions.md": "4af3b6d7f39d01102b4f6b4514d755d9a75d1ad1de1c4ad54ee7828145a0c2df",
+    ".github/instructions/vue/vue.instructions.md": "de63c95957c69dc99792b3840b79f1627270a6a1d8c8a4aba99a4d2bdf3316e3",
+    "rules.md": "3a214e9dc3172ec33de638f88c4c565cf2bbbfca280740a04abf3af7659338db",
+    "rules/android/rules.md": "d620445fd06039419e668ecc3d4027c35b41cc8e6ad7dcf19b55e6241769db75",
+    "rules/angular/rules-extra.md": "2c97fdbfa62f74572eda4b1e3c5a392da718beda7bd945d5f2742f452108d9ea",
+    "rules/angular/rules.md": "3f5d873a90a60e17a58b3344bc857c9b252299f4f1191e394a1d4be56416ea23",
+    "rules/common/api-data-integrity.md": "85cfc8c69e38552de15b793061c1cd7518380f549a220dae755b9780e13c838a",
+    "rules/common/code-quality.md": "86aa9aab12302f8b5b9d382c6f4d5927e0c83d7f273de0f8d6e89d99fc9c6f71",
+    "rules/common/pull-request.md": "cbe5dc0b0e61aa196684b738a7419639b0010cfe689ba9a7f05546749eff1e75",
+    "rules/common/security.md": "cd812964d36f37ae00774ec2d78309f03a39fe594d79ec0147fc2d05b980d4ad",
+    "rules/common/testing.md": "0e806e3638a135f3506408c8ca229c47854cf9eb98401978bcc2278528ecf906",
+    "rules/cpp/rules.md": "2d48a7a87a88a369dbc804ba3e23f161c485eb24e7f2d689b3b7a46df0dd0a3c",
+    "rules/devops/rules.md": "13f391522cf49b1b71819c3b05211ca99313631091c67fc2ffebf6522f2d3a68",
+    "rules/dotnet/rules.md": "0a01027ffae5034d61cde2a8a7e28f4a23bd1552488241d46557fbaa12d5b0bd",
+    "rules/flutter/rules.md": "7054af78b96527ac60a21ea9820c977dd6a264df8cb8c36160111c270a27e459",
+    "rules/go/rules.md": "fe8d7e673c3b79ec19410c26ced777f76c6f4dfad27f121ad46c2eaa136369a6",
+    "rules/ios/rules.md": "e6163199152274a655eda94fc14e1d20107a96c769ce02a57813c7e81097f2f9",
+    "rules/java/rules.md": "87ee5d118640c03a668794479c9fd15be61eaf3f89e9306c8fa3f02ddfb5f8b7",
+    "rules/kotlin/rules.md": "0e815922f4a1fb2e348a1595094080b1330de112cc7f3efa6959335d6cec31bf",
+    "rules/nextjs/rules.md": "6b37d7bd9afa9c252cb9dda60c9977f5b622e117940ff48cd479d35ea07651b8",
+    "rules/nodejs/rules.md": "ed43716ddccbf5832a1b93f7cc40cfc44b9c063e2d8e7718deeb1ec2c587efb0",
+    "rules/php/rules.md": "7cd75f0eb85bb80da57ae3e24054f37f9efa7e2ff61142eed0a10c272fb12d65",
+    "rules/python/rules.md": "02fb1c3a89b0f73ae406bff198f9a3cb1b704eee405abd9290ae7559e187ea7e",
+    "rules/react-native/rules.md": "2beb3a74fec8ad951becb9385e9b0821750c7cec5f36c3a51ca05bb1e5d07524",
+    "rules/react/rules.md": "a7096c35d3fd78f20213394f300393849b80857394ab57d313a34a8a21a7da32",
+    "rules/ruby/rules.md": "ee77296ccda5e66cadf38379d92629f5970c477174bd6b35dbbf2337ccfcd5f9",
+    "rules/rust/rules.md": "8dd9109f692470e95b0977b15344006a3e29b1c04eab7b95abedd06d25bfb9c6",
+    "rules/sql/rules.md": "b298317c5ae3179fa84035f8db468422f345034bbf24cbb69880810bccbc389d",
+    "rules/unknown/rules.md": "5de2fdd663fd760c1e3ae474663612b851b765e343dca670996597c1613ba96a",
+    "rules/vue/rules.md": "efaed9e230b74a46901b618e2a91a42dfe71cfcc0641c47c719fefbc880df9c2"
+  },
+  "engineFiles": {
+    "src/lib/reviewer-core/security-rules.ts": "da566399d705df6370f21eb4534472377ba09fb87e33f40788998e3ee6cf744d",
+    "src/lib/reviewer-core/rules-scanner.ts": "36a4567aa45b73d491372ee4601d5ca18b47bfb46bb3b9eece88b73d7fba4b6f",
+    "src/lib/reviewer-core/manifest-scanner.ts": "0026e1bed22a324b94f33a1817fb798f9ae48c9b1a5d1004f835df3127094782",
+    "src/lib/reviewer-core/repo-assessment.ts": "179e31b1d5f32807fe64d17c652d29f00ca3bf17b5d540dfbc15b42c2be0b443",
+    "src/lib/reviewer-core/security-scoring.ts": "57e2a2991ecd43e05dfd55214d2114fbca5707d4f4739fe169c4ac797184773e"
+  }
+}

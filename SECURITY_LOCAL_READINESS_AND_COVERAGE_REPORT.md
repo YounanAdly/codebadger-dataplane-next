@@ -160,3 +160,22 @@ When you are ready to run the authorized assessment on the breached customer pro
    ```
 3. **Run the live AI contextual security review** (with an authorized LLM API key configured) over high-risk auth, multi-tenant, billing, webhook, upload, and admin modules to uncover complex cross-file BOLA/BFLA and business-logic flaws that no static pattern scanner can detect alone.
 4. **Prioritize remediation using evidence + risk tier:** Start with verified Critical/High findings (`secrets` → immediate credential rotation + Git history scrub, `injection`/`auth`/`authz`/`deserialization` → hotfix + regression test), then verify every fix against the rule's `verificationGuidance`.
+
+## Update 2026-12-14 — local scanner layer delivered
+
+External scanners are now installed in the local tool cache and driven by a real orchestrator:
+
+- Trivy 0.77.0, Gitleaks 8.30.1, OSV-Scanner 2.7.1 installed under `.codrevia-tools/bin` (gitignored).
+- Semgrep CE is wired but not installed; its batch reports `unavailable` and its coverage is listed as missing.
+- Real runs on a safe fixture produced 4 native, 10 Trivy, 2 Gitleaks and 7 OSV findings (16 after dedupe).
+- Every scanner is invoked with argument arrays, an allow-listed environment, a timeout and an output cap.
+- Findings are normalized to one contract, re-anchored to the scanned checkout, and secrets are redacted.
+
+Details: `LOCAL_SECURITY_TOOLS_MATRIX.md`, `LOCAL_CLI_SECURITY_ENGINE_ARCHITECTURE.md`.
+
+## Update 2026-12-14 — Semgrep, AI layer, database sync
+
+- Semgrep CE 1.136.0 installed and executing offline with a local rule pack; SARIF ingestion verified.
+- Hybrid AI layer implemented (context index, staged analysis, evidence validation, consent gate); live Gemini remains unverified because no runtime key exists.
+- CLI runs can be persisted to the Control Plane: run, plan, batch checkpoints, findings and timeline, idempotently. Proven against a local PostgreSQL instance.
+- Frozen catalog re-verified: 177 modular + 13 legacy + 10 manifest = 200 deterministic checks; 144 instruction packs unchanged.

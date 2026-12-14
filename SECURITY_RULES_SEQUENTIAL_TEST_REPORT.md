@@ -301,3 +301,22 @@ Every rule below was verified individually for positive detection (exact rule ID
 | `sec-mem-c-use-after-free-free-not-nulled` | C/C++ Use-After-Free / Double-Free after free(ptr) | critical | CWE-416 | 1/2/2 | PASS | PASS | PASS | **PASS** | Edge hit verified: Double free(buf) caught; Mitigation/FP guard verified: Multi-line error block closing before use ignored |
 | `sec-mem-rust-unsafe-raw-ptr` | Rust unsafe transmute / from_raw_parts without // SAFETY: | high | CWE-119, CWE-787 | 1/1/1 | PASS | PASS | PASS | **PASS** | Mitigation/FP guard verified: Documented // SAFETY: invariant skipped |
 | `sec-mem-go-unsafe-pointer` | Go unsafe.Pointer(uintptr(...)) / reflect.SliceHeader | medium | CWE-119, CWE-787 | 1/1/1 | PASS | PASS | PASS | **PASS** | Edge hit verified: unsafe.Pointer(uintptr(addr)) caught |
+
+## Update 2026-12-14 — frozen catalog re-verified
+
+- Baseline manifest written to `SECURITY_RULES_BASELINE.json`: SHA-256 of the nine catalog/engine
+  files plus the ordered list of 177 rule ids.
+- `node scripts/verify-rule-baseline.ts` reports: `Rule baseline OK: 177 frozen rules, 9 files unchanged.`
+- No rule definition was edited, renamed, deleted, re-scoped or re-severity-assigned.
+- Five new rules were added in `src/lib/reviewer-core/additional-security-rules/` with distinct ids and
+  are reachable only through the explicit composite catalog.
+- Full suite: 473 tests pass, 0 fail (baseline before this work: 440 pass).
+
+## Update 2026-12-14 — full validation
+
+- `npm test`: 479 tests, 479 pass, 0 fail (baseline before this work: 440).
+- `npx tsc --noEmit`: clean.
+- `npm run build`: succeeds.
+- `npx eslint` on the new code: 0 errors, 8 warnings (unused-export notices). Pre-existing repository files still report 10 errors (for example `src/app`); they are not caused by this work and were not touched.
+- `node scripts/verify-rule-baseline.ts`: 177 modular + 13 legacy + 10 manifest = 200 checks; 5 engine files and 144 instruction packs unchanged.
+- Test-count reconciliation: 440 -> 479 = **+39**. New tests: security-tools 17, additional rules 13, hybrid AI guard 3, AI analysis 6 (= 39). No existing expectation was changed to inflate the count.

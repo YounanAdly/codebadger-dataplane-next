@@ -1,0 +1,23 @@
+// src/lib/security-tools/index.ts
+export * from "./types.ts";
+export { runProcess, assertExecutable, UnsafeCommandError } from "./process-runner.ts";
+export { discoverTool, resolveToolBinary, probeVersion, toAvailability, trivyDatabasePresent, osvDatabasePresent, TOOL_CACHE_DIRNAME } from "./tool-discovery.ts";
+export { TOOL_DESCRIPTORS, TOOL_IDS, descriptorFor, toolsForProfile, runsHistoryScan, profileRequestsAi, TOOL_VERSION_PROBES } from "./registry.ts";
+export { correlateFindings, summarizeFindings } from "./finding-correlator.ts";
+export { LocalJournal, readJournal, checkResumeCompatibility, defaultJournalRoot, newRunId } from "./local-journal.ts";
+export { snapshotResources, planConcurrency } from "./resource-manager.ts";
+export { runLocalScan } from "./orchestrator.ts";
+export type { ScanOptions } from "./orchestrator.ts";
+export { buildFinding, toRelativePath, redactSecrets, readEvidence } from "./normalize.ts";
+export { buildRepositoryContextIndex, planContextBatches } from "./ai-context.ts";
+export { runSemgrep } from "./adapters/semgrep.ts";
+export { runTrivy } from "./adapters/trivy.ts";
+export { runGitleaks } from "./adapters/gitleaks.ts";
+export { runOsvScanner } from "./adapters/osv-scanner.ts";
+export { syncRunToControlPlane, resolveCredentials, SyncError } from "./control-plane-sync.ts";
+export type { SyncResult } from "./control-plane-sync.ts";
+export type { SyncReceipt } from "./sync-receipt.ts";
+export { runPrScan } from "./pr-scan.ts";
+export type { PrScanOptions, PrScanSummary } from "./pr-scan.ts";
+export { updateVulnerabilityDatabases } from "./tool-maintenance.ts";
+export type { ToolMaintenanceResult } from "./tool-maintenance.ts";
