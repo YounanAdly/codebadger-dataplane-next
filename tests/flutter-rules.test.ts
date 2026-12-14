@@ -237,13 +237,15 @@ describe("flutter rules — deterministic scanner layer", () => {
     assert.ok(ngFindings.some((f) => f.scannerRuleId === "ng-input-decorator"));
   });
 
-  test("positive fixture produces exactly the documented scanner findings", () => {
+  test("positive fixture produces the documented deterministic security findings", () => {
     const findings = scanDiff(parseUnifiedDiffFiles(readDiff("positive.diff")));
     assert.deepEqual(
       findings.map((f) => `${f.file}:${f.line}:${f.scannerRuleId}`).sort(),
       [
         "android/app/src/main/AndroidManifest.xml:5:android-cleartext-traffic",
+        "lib/api_client.dart:5:sec-secret-provider-api-key",
         "lib/api_client.dart:9:dart-tls-bypass",
+        "lib/profile_screen.dart:29:sec-mobile-plaintext-secret-storage",
       ]
     );
   });

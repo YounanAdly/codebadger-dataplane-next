@@ -13,6 +13,10 @@
 // reading the full theme token table in rules.md. The scanner only catches
 // syntactic violations that regex can determine with 100% accuracy.
 
+import { scanSecurityLines, SECURITY_RULES } from "./security-rules.ts";
+import { scanDiffManifests } from "./manifest-scanner.ts";
+import { computeSecurityRiskScore } from "./security-scoring.ts";
+
 /**
  * Rule table.
  * Each rule has:
@@ -674,20 +678,51 @@ export function parseUnifiedDiffFiles(diff) {
   return out;
 }
 
+export { SECURITY_RULES, scanSecurityLines, scanDiffManifests };
+
 export function scanDiff(files) {
-  const findings = [];
+  const rawFindings = [];
+  const manifestDiffInputs = [];
+
   for (const f of files) {
-    const added = extractAddedLines(f.diff);
-    for (const { lineNumber, content } of added) {
+    const contextLines = extractDiffLinesWithContext(f.diff);
+    manifestDiffInputs.push({ path: f.path, diff: f.diff || "", lines: contextLines });
+
+    for (const { lineNumber, content, isAdded } of contextLines) {
+      if (!isAdded) continue;
       for (const rule of RULES) {
         if (!rule.filePattern.test(f.path)) continue;
         const match = rule.match(content, f.path);
         if (!match) continue;
         const built = rule.build(match);
-        findings.push({
+        const isSecurity = built.category === "security";
+        const risk = isSecurity
+          ? computeSecurityRiskScore({ severity: "critical", confidence: "high", exploitability: "moderate", exposure: "public" })
+          : null;
+        rawFindings.push({
           file: f.path,
           line: lineNumber,
           severity: "critical",
+          ...(isSecurity
+            ? {
+                confidence: "high",
+                riskScore: risk.score,
+                riskReason: risk.reason,
+                domain: "mobile",
+                subcategory: "mobile",
+                detectionMethod: "deterministic-pattern",
+                cwe: rule.id === "dart-tls-bypass" ? ["CWE-295"] : ["CWE-319"],
+                owasp: ["A04:2025", "MASVS-NETWORK-1"],
+                remediation:
+                  rule.id === "dart-tls-bypass"
+                    ? "Remove the `badCertificateCallback` bypass and validate certificates against system roots or pinned CA certificates."
+                    : 'Set `android:usesCleartextTraffic="false"` in release manifests and restrict any justified exception via `android:networkSecurityConfig`.',
+                verificationGuidance:
+                  rule.id === "dart-tls-bypass"
+                    ? "Test against a self-signed certificate and assert the HTTP client rejects the TLS handshake."
+                    : "Inspect merged release `AndroidManifest.xml` and verify `usesCleartextTraffic` is `false`.",
+              }
+            : {}),
           source: "scanner",
           scannerRuleId: rule.id,
           category: built.category,
@@ -697,8 +732,167 @@ export function scanDiff(files) {
         });
       }
     }
+
+    // Run the multi-language deterministic security ruleset over hunk lines
+    // (preserving unchanged hunk context for guards/multi-line rules while
+    // attributing findings strictly to code introduced/modified by the PR).
+    const securityFindings = scanSecurityLines(f.path, contextLines);
+    rawFindings.push(...securityFindings);
   }
+
+  // Run Layer 2 static dependency & supply-chain manifest checks on changed manifests.
+  const manifestFindings = scanDiffManifests(manifestDiffInputs).map((mf) => ({
+    file: mf.file,
+    line: mf.line,
+    severity: mf.severity,
+    confidence: mf.confidence,
+    riskScore: mf.riskScore,
+    riskReason: mf.riskReason,
+    source: "scanner",
+    scannerRuleId: mf.ruleId,
+    category: "security",
+    domain: mf.domain,
+    subcategory: mf.subcategory,
+    detectionMethod: mf.detectionMethod,
+    cwe: mf.cwe,
+    owasp: mf.owasp,
+    title: mf.title,
+    explanation: mf.explanation,
+    remediation: mf.remediation,
+    verificationGuidance: mf.verificationGuidance,
+    ruleRef: mf.ruleRef,
+  }));
+  rawFindings.push(...manifestFindings);
+
+  // Deduplicate exact same ruleId on the same (file, line), and suppress
+  // manifest-vs-code duplicates on the same (file, line, primary CWE) while
+  // preserving distinct specialized code rules (e.g., LLM05 + eval on same line).
+  const findings = [];
+  const seenRule = new Set();
+  const seenCodeCwe = new Set();
+  for (const finding of rawFindings) {
+    const ruleKey = `${finding.file}::${finding.line}::${finding.scannerRuleId}`;
+    if (seenRule.has(ruleKey)) continue;
+    const primaryCwe = Array.isArray(finding.cwe) && finding.cwe[0] ? finding.cwe[0] : null;
+    if (finding.detectionMethod === "deterministic-manifest" && primaryCwe) {
+      if (seenCodeCwe.has(`${finding.file}::${finding.line}::${primaryCwe}`)) continue;
+    } else if (finding.category === "security" && primaryCwe) {
+      seenCodeCwe.add(`${finding.file}::${finding.line}::${primaryCwe}`);
+    }
+    seenRule.add(ruleKey);
+    findings.push(finding);
+  }
+
   return findings;
+}
+
+/**
+ * Scan complete source file contents (used by full-repository security assessments,
+ * where every line of an existing file is inspected — not just a recent PR diff).
+ */
+export function scanFileContent(filePath, content) {
+  if (!filePath || typeof content !== "string") return [];
+  const rawLines = content.split(/\r?\n/);
+  const lines = rawLines.map((line, index) => ({ lineNumber: index + 1, content: line }));
+  const findings = [];
+  for (const { lineNumber, content: lineContent } of lines) {
+    for (const rule of RULES) {
+      // Only run security rules from the legacy RULES array in full-repo security mode
+      // (skip Angular-specific style rules unless scanning a PR diff).
+      if (rule.id !== "dart-tls-bypass" && rule.id !== "android-cleartext-traffic") continue;
+      if (!rule.filePattern.test(filePath)) continue;
+      const match = rule.match(lineContent, filePath);
+      if (!match) continue;
+      const built = rule.build(match);
+      const risk = computeSecurityRiskScore({ severity: "critical", confidence: "high", exploitability: "moderate", exposure: "public" });
+      findings.push({
+        file: filePath,
+        line: lineNumber,
+        severity: "critical" as const,
+        confidence: "high" as const,
+        riskScore: risk.score,
+        riskReason: risk.reason,
+        cwe: rule.id === "dart-tls-bypass" ? ["CWE-295"] : ["CWE-319"],
+        owasp: ["A04:2025", "MASVS-NETWORK-1"],
+        source: "scanner" as const,
+        scannerRuleId: rule.id,
+        category: "security" as const,
+        domain: "mobile" as const,
+        subcategory: "mobile" as const,
+        detectionMethod: "deterministic-pattern" as const,
+        title: built.title,
+        explanation: built.explanation,
+        remediation:
+          rule.id === "dart-tls-bypass"
+            ? "Remove the `badCertificateCallback` bypass and validate certificates against system roots or pinned CA certificates."
+            : 'Set `android:usesCleartextTraffic="false"` in release manifests and restrict any justified exception via `android:networkSecurityConfig`.',
+        verificationGuidance:
+          rule.id === "dart-tls-bypass"
+            ? "Test against a self-signed certificate and assert the HTTP client rejects the TLS handshake."
+            : "Inspect merged release `AndroidManifest.xml` and verify `usesCleartextTraffic` is `false`.",
+        ruleRef: built.ruleRef,
+      });
+    }
+  }
+  findings.push(...scanSecurityLines(filePath, lines));
+  return findings;
+}
+
+/**
+ * Parse a unified diff hunk-by-hunk, preserving BOTH added (`+`) lines and
+ * unchanged (` `) context lines with their 1-based line numbers in the NEW file,
+ * change status (`isAdded`), and `hunkIndex`.
+ *
+ * Deleted (`-`) lines are intentionally omitted so removed vulnerable code
+ * never influences analysis of the resulting PR revision.
+ */
+export function extractDiffLinesWithContext(diff) {
+  if (!diff || typeof diff !== "string") return [];
+  const lines = diff.split(/\r?\n/);
+  const result = [];
+  let newLineNo = 0;
+  let hunkIndex = -1;
+  let inHunk = false;
+
+  for (const line of lines) {
+    if (line.startsWith("@@")) {
+      const m = line.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) {
+        newLineNo = parseInt(m[1], 10) - 1;
+        hunkIndex++;
+        inHunk = true;
+      }
+      continue;
+    }
+    if (
+      line.startsWith("diff --git ") ||
+      line.startsWith("index ") ||
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ") ||
+      line.startsWith("new file mode") ||
+      line.startsWith("deleted file mode") ||
+      line.startsWith("old mode") ||
+      line.startsWith("new mode") ||
+      line.startsWith("similarity index") ||
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ") ||
+      line.startsWith("\\ No newline")
+    ) {
+      if (line.startsWith("diff --git ")) inHunk = false;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("+")) {
+      newLineNo++;
+      result.push({ lineNumber: newLineNo, content: line.slice(1), isAdded: true, hunkIndex });
+    } else if (line.startsWith("-")) {
+      // Deleted from old file — excluded from resulting file analysis.
+    } else if (line.startsWith(" ")) {
+      newLineNo++;
+      result.push({ lineNumber: newLineNo, content: line.slice(1), isAdded: false, hunkIndex });
+    }
+  }
+  return result;
 }
 
 /**
@@ -706,25 +900,7 @@ export function scanDiff(files) {
  * in the NEW file (right side).
  */
 function extractAddedLines(diff) {
-  const lines = diff.split("\n");
-  const added = [];
-  let newLineNo = 0;
-  for (const line of lines) {
-    if (line.startsWith("@@")) {
-      const m = line.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (m) newLineNo = parseInt(m[1], 10) - 1;
-      continue;
-    }
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
-    if (line.startsWith("+")) {
-      newLineNo++;
-      added.push({ lineNumber: newLineNo, content: line.slice(1) });
-    } else if (line.startsWith("-")) {
-      // deleted from old — does not advance new-file line counter
-    } else {
-      // context line
-      newLineNo++;
-    }
-  }
-  return added;
+  return extractDiffLinesWithContext(diff)
+    .filter((l) => l.isAdded)
+    .map(({ lineNumber, content }) => ({ lineNumber, content }));
 }

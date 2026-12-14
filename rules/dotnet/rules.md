@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/dot
 
 - .github/instructions/dotnet/csharp.instructions.md — C# correctness: async/await, ConfigureAwait, disposal ownership, cancellation, LINQ discipline
 - .github/instructions/dotnet/aspnet.instructions.md — ASP.NET Core & EF Core: authorization, DI lifetimes, N+1, transactions, bounded queries
+- .github/instructions/dotnet/security.instructions.md — security: authorization/IDOR, EF Core SQLi, deserialization, XXE, TLS/crypto, overposting, open redirects
 - .github/instructions/dotnet/testing.instructions.md — xUnit/NUnit behavior assertions with the project's stack
 
 ## Baseline rules (always loaded)

@@ -99,13 +99,15 @@ describe("flutter review pipeline — production executeReview over fixtures", (
       assert.match(systemPrompt, /- flutter — confidence 1\.00/);
       assert.match(calls[0].url, /generativelanguage\.googleapis\.com/);
 
-      // Deterministic scanner layer fired on the two known criticals.
+      // Deterministic scanner layer fired on all four security defects in positive.diff.
       const scannerFindings = result.scannerFindings;
       assert.deepEqual(
         scannerFindings.map((f) => `${f.file}:${f.line}:${f.scannerRuleId}`).sort(),
         [
           "android/app/src/main/AndroidManifest.xml:5:android-cleartext-traffic",
+          "lib/api_client.dart:5:sec-secret-provider-api-key",
           "lib/api_client.dart:9:dart-tls-bypass",
+          "lib/profile_screen.dart:29:sec-mobile-plaintext-secret-storage",
         ]
       );
 
@@ -120,8 +122,10 @@ describe("flutter review pipeline — production executeReview over fixtures", (
       assert.equal(apiKeyFinding.platform, "flutter");
 
       // Client-side verdict: any critical/high (scanner criticals here) blocks.
+      // 4 deterministic security findings + 2 non-overlapping AI findings = 6 merged findings
+      // (the overlapping AI finding on lib/api_client.dart:5 is deduplicated in favor of the scanner).
       assert.equal(result.verdict, "request_changes");
-      assert.equal(result.allFindings.length, 5);
+      assert.equal(result.allFindings.length, 6);
       assert.ok(result.summaryMd.includes("Codrevia"));
     } finally {
       restoreFetch();

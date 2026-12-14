@@ -14,6 +14,7 @@ Independent, self-contained instruction packages under `.github/instructions/pyt
 - .github/instructions/python/python.instructions.md — language correctness: exceptions, mutable defaults, typing, context managers, datetime/bytes pitfalls
 - .github/instructions/python/async-python.instructions.md — asyncio/threading discipline: no blocking on the loop, task references, cancellation, bounded concurrency
 - .github/instructions/python/web.instructions.md — Django/FastAPI/Flask request layer: auth, parameterized ORM/SQL, validation, N+1, queues
+- .github/instructions/python/security.instructions.md — security: SQLi, command/template injection, pickle/YAML deserialization, XXE, SSRF, path traversal, BOLA, AI/LLM RAG safety
 - .github/instructions/python/testing.instructions.md — pytest-style deterministic tests with the project's fixtures
 
 ## Baseline rules (always loaded)

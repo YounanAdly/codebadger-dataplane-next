@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/rub
 
 - .github/instructions/ruby/ruby.instructions.md — language correctness: exceptions, dynamic dispatch, mutation of shared state, coercion traps
 - .github/instructions/ruby/rails.instructions.md — Rails: authorization, strong parameters, ActiveRecord N+1, jobs, migrations
+- .github/instructions/ruby/security.instructions.md — security: SQL/command/eval injection, Marshal/YAML deserialization, Pundit authz, strong params, ERB XSS, CSRF, SSRF
 - .github/instructions/ruby/testing.instructions.md — RSpec/Minitest behavior assertions with the project's stack
 
 ## Baseline rules (always loaded)

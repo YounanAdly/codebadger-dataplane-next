@@ -4,7 +4,7 @@
  * diff build, marker-guarded idempotent publish, and marker reconciliation.
  */
 import type { Octokit } from "@octokit/rest";
-import { makeOctokit, fetchPrDiff, renderComment, postSummary, cleanupOldBotComments, postReview } from "../providers/github.ts";
+import { makeOctokit, fetchPrDiff, renderComment, postSummary, cleanupOldBotComments, githubReviewComment } from "../providers/github.ts";
 import { executeReview } from "../reviewer-core/ai-review.ts";
 import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner.ts";
 
@@ -41,7 +41,7 @@ export function createGithubAdapter(spec: ReviewJobSpec): ProviderReviewAdapter 
       const octokit = await octokitPromise;
       const diff = await fetchPrDiff(octokit, owner, repo, prNumber);
       const limited = diff.length > 50_000 ? diff.slice(0, 50_000) + "\n\n[...truncated...]" : diff;
-      return { diff: limited };
+      return { diff: limited, partial: limited !== diff };
     },
 
     async fetchPrMetadata() {
@@ -73,7 +73,7 @@ export function createGithubAdapter(spec: ReviewJobSpec): ProviderReviewAdapter 
           commit_id: spec.headSha,
           event: "COMMENT",
           ...(result.comments.length > 0
-            ? { comments: result.comments.map((c) => ({ path: c.file, body: c.body, side: "RIGHT" as const, ...(c.endLine && c.endLine > c.line ? { start_line: c.line, start_side: "RIGHT" as const, line: c.endLine } : {}) })) }
+            ? { comments: result.comments.map(githubReviewComment) }
             : { body: "Codrevia: no inline findings." }),
         });
         reviewId = review?.id;

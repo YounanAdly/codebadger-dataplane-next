@@ -88,7 +88,9 @@ describe("language review pipeline — production executeReview over fixtures", 
       assert.equal(byFile["src/components/CommentList.tsx:15"].platform, "react");
       assert.equal(byFile["server.js:9"].platform, "nodejs");
       assert.equal(result.verdict, "request_changes");
-      assert.equal(result.scannerFindings.length, 0, "no deterministic rule matches these languages");
+      assert.ok(result.scannerFindings.length >= 4, "deterministic security rules catch XSS, SQLi, insecure random, and stack exposure");
+      assert.ok(result.scannerFindings.some((f) => f.scannerRuleId === "sec-xss-react-dangerous-html"));
+      assert.ok(result.scannerFindings.some((f) => f.scannerRuleId === "sec-sqli-js-template"));
     } finally {
       restoreFetch();
     }

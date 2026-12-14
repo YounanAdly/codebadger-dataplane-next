@@ -2,6 +2,10 @@
 
 Apply when the pull request touches Rust code: `.rs` files, `Cargo.toml`, `Cargo.lock`.
 
+## Instruction files
+
+- .github/instructions/rust/security.instructions.md — Rust security rules: unsafe invariants, FFI, SQLi/CMDi, TLS/crypto, panic/DoS, and Cargo supply chain
+
 1. Propagate errors with `?` and project error types — `unwrap()`/`expect()` only in tests, prototypes, or provably infallible spots (and say why); never in library or request-handling paths.
 2. `panic!`, array indexing, and integer arithmetic that can panic at service boundaries are findings unless the invariant is locally proven.
 3. `unsafe` blocks need justification in the same change: what invariant upholds safety, why safe Rust cannot do it, and the smallest possible scope. New `unsafe` without a comment is a finding.

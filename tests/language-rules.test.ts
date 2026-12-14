@@ -89,6 +89,21 @@ const PATH_UNIVERSE = [
   // Ruby
   "app/models/order.rb",
   "spec/models/order_spec.rb",
+  // Rust / C++ / SQL / Kotlin / React Native
+  "src/main.rs",
+  "Cargo.toml",
+  "src/parser.cpp",
+  "CMakeLists.txt",
+  "db/migrations/002_add_users.sql",
+  "src/main/kotlin/app/User.kt",
+  "App.tsx",
+  "app.json",
+  // DevOps / Cloud / IaC / CI-CD
+  "Dockerfile",
+  "docker-compose.yml",
+  "k8s/deployment.yaml",
+  "infra/main.tf",
+  ".github/workflows/deploy.yml",
 ];
 
 // One representative changed-file set per supported platform. Swift sources
@@ -112,7 +127,9 @@ const DETECTION_SAMPLES = {
   php: ["composer.json", "src/Controller/Home.php"],
   ruby: ["Gemfile", "app/models/user.rb"],
   rust: ["Cargo.toml", "src/main.rs"],
+  cpp: ["CMakeLists.txt", "src/parser.cpp"],
   sql: ["db/migrations/002_add_users.sql"],
+  devops: ["Dockerfile", ".github/workflows/deploy.yml", "infra/main.tf"],
 };
 
 const listInstructionFiles = (library) =>
@@ -124,7 +141,8 @@ const listInstructionFiles = (library) =>
 // library — index/disk sync and frontmatter validity are checked for each.
 const INSTRUCTION_LIBRARIES = [
   "angular", "android", "ios", "react", "vue", "nextjs", "nodejs",
-  "python", "java", "dotnet", "go", "php", "ruby",
+  "python", "java", "dotnet", "go", "php", "ruby", "rust", "cpp",
+  "sql", "kotlin", "react-native", "devops",
 ];
 
 describe("language rules — Level 1: instruction library integrity", () => {

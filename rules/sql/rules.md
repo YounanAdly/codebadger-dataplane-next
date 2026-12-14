@@ -2,6 +2,10 @@
 
 Apply when the pull request touches SQL code: `.sql` files, migrations, schema changes.
 
+## Instruction files
+
+- .github/instructions/sql/security.instructions.md — SQL & database security: RLS tenant isolation, SECURITY DEFINER hardening, dynamic SQLi, least privilege, and TLS
+
 1. No string interpolation or concatenation of user input into SQL — parameterized queries or the project's query builder, including inside migrations that execute dynamic SQL.
 2. Destructive schema changes (`DROP TABLE`, `DROP COLUMN`, type changes that rewrite data, `TRUNCATE`) must be explicit in the PR description and reversible or phased; silent data loss is a critical finding.
 3. Migrations run before the code that needs them ships: a deploy that removes a column while old code still reads it, or adds a `NOT NULL` column without a default/backfill plan, is a finding.

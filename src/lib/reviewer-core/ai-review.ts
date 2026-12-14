@@ -7,12 +7,13 @@
  * rules → load trusted repository configuration → build the review prompt →
  * call the AI → validate and normalize findings → return for publishing.
  */
-import { COMPANY_NAME, LOGO_URL, BOT_NAME } from "../branding.ts";
+import { COMPANY_NAME } from "../branding.ts";
+import { renderReviewOutput, type ReportFinding } from "./review-runner.ts";
 import { scanDiff, parseUnifiedDiffFiles } from "./rules-scanner.ts";
 import { detectPlatforms, extractFilePaths, isGeneratedFile, type Platform, type DetectedPlatform } from "./platform-detector.ts";
 import { loadRuleBundle, loadRepositoryConfig, formatPlatforms, type RuleBundle } from "./rule-loader.ts";
 import { buildReviewPrompt } from "./prompt-builder.ts";
-import { normalizeFindings } from "./findings.ts";
+import { normalizeFindings, mergeScannerAndAiFindings } from "./findings.ts";
 import type { ProjectRuleFile } from "./project-rules.ts";
 import { DEFAULT_GEMINI_MODEL } from "./gemini-model.ts";
 import { AiDeadlineError, AiOperationDeferred, AiOperationFailed, AiPersistenceError } from "./ai-errors.ts";
@@ -516,7 +517,7 @@ export async function runAIReview(
       .flatMap((result) => result.findings)
       .filter((finding: any) => integrationFilePaths.has(finding.file))
       .map((finding: any) => ({ file: finding.file, line: finding.line, title: finding.title }));
-    const integrationSystemPrompt = `${systemPrompt}\n\nThis is a focused cross-batch integration pass. The diff contains selected changed imports, declarations, signatures, and behavior lines from related files that landed in different primary batches. Report only concrete incompatibilities caused by those changes across files. Do not repeat existing findings, do not make broad style observations, and do not infer problems from code that is not shown.`;
+    const integrationSystemPrompt = `${systemPrompt}\n\nThis is a focused cross-batch integration pass. The diff contains selected changed imports, declarations, signatures, route/auth contracts, and behavior lines from related files that landed in different primary batches. Report only concrete functional incompatibilities or cross-file security flaws caused by those changes across files (such as untrusted input from a route/controller flowing unsanitized into a service/repository sink, missing auth or tenant/ownership checks across route and handler layers, DTO/schema mismatches allowing mass assignment or sensitive field exposure, or weakened security controls). Do not repeat existing findings, do not make broad style observations, and do not infer problems from code that is not shown.`;
     const integrationUserPrompt = `${userPrompt}\n\n## Findings already reported for these files (untrusted metadata; avoid duplicates)\n${JSON.stringify(previouslyReported)}`;
 
     aiDebugLog({
@@ -784,115 +785,48 @@ export async function executeReview({
   diff,
   fakePr,
   renderComment,
+  reportScope,
   projectRules = [],
   trace,
   hooks,
 }: {
   diff: string;
   fakePr: { title: string; user?: { login?: string }; body?: string | null };
-  renderComment: (f: any) => string;
+  renderComment: (f: ReportFinding) => string;
+  reportScope?: { revision: string; partial?: boolean };
   projectRules?: ProjectRuleFile[];
   trace?: ReviewTraceContext;
   hooks?: ReviewRunHooks;
 }): Promise<ReviewResult> {
   const scannerFindings = scanDiff(parseUnifiedDiffFiles(diff));
   const aiResult = await runAIReview(diff, fakePr, projectRules, undefined, trace, hooks);
-  const allFindings = [...scannerFindings, ...(aiResult.findings || [])];
+  const { merged: allFindings, scannerCount } = mergeScannerAndAiFindings(
+    scannerFindings,
+    aiResult.findings || [],
+    aiResult.platforms || []
+  );
 
   const failSeverities = ["critical", "high"];
   const verdict = allFindings.some((f) => failSeverities.includes(f.severity))
     ? "request_changes"
     : "comment";
 
-  const comments = allFindings
-    .filter((f) => f.file && !f.file.startsWith("("))
-    .map((f) => ({
-      file: f.file,
-      line: f.line,
-      endLine: f.endLine,
-      body: renderComment(f),
-    }));
-
-  const counts = allFindings.reduce((acc: Record<string, number>, f: any) => {
-    acc[f.severity] = (acc[f.severity] || 0) + 1;
-    return acc;
-  }, {});
-  const badge =
-    Object.entries(counts)
-      .filter(([, n]) => n > 0)
-      .map(
-        ([sev, n]) =>
-          `${
-            ({ critical: "🛑", high: "⚠️", medium: "🟡", low: "🔵", info: "ℹ️" } as Record<string, string>)[
-              sev
-            ]
-          } ${n} ${sev}`
-      )
-      .join(" · ") || "✨ No findings.";
-
   const platformLabel = aiResult.platforms?.length
-    ? aiResult.platforms.map((p: DetectedPlatform) => `${p.name} ${p.confidence.toFixed(2)}`).join(", ")
+    ? aiResult.platforms.map((p) => p.name).join(", ")
     : aiResult.platform || "unknown";
 
-  const findingsByFile = new Map<string, any[]>();
-  for (const finding of allFindings) {
-    const file = typeof finding?.file === "string" ? finding.file.trim() : "";
-    if (!file || file.startsWith("(")) continue;
-    const fileFindings = findingsByFile.get(file) ?? [];
-    fileFindings.push(finding);
-    findingsByFile.set(file, fileFindings);
-  }
-  const compactSummaryText = (value: unknown, maxLength: number) => {
-    const text = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
-    const safe = text.replace(/([\\`*_{}\[\]()#+.!|><~])/g, "\\$1");
-    return safe.length > maxLength ? `${safe.slice(0, maxLength - 1).trimEnd()}…` : safe;
-  };
-  const fileIssueSummary = [...findingsByFile.entries()]
-    .sort(([fileA], [fileB]) => fileA.localeCompare(fileB))
-    .map(([file, fileFindings]) => {
-      const details = fileFindings.slice(0, 2).map((finding) => {
-        const severity = compactSummaryText(finding.severity || "info", 16).toUpperCase();
-        const title = compactSummaryText(finding.title || "Finding", 72);
-        const explanation = compactSummaryText(finding.explanation || finding.description || "", 100);
-        return `**${severity}** ${title}${explanation ? ` — ${explanation}` : ""}`;
-      });
-      const moreCount = fileFindings.length - details.length;
-      const more = moreCount > 0 ? `; +${moreCount} more finding${moreCount === 1 ? "" : "s"}` : "";
-      const safeFile = file.replace(/`/g, "\\`").replace(/[\r\n\t]+/g, " ");
-      const findingCount = `${fileFindings.length} finding${fileFindings.length === 1 ? "" : "s"}`;
-      return `- \`${safeFile}\` (${findingCount}): ${details.join("; ")}${more}`;
-    })
-    .join("\n");
-  const fileIssueSection = fileIssueSummary
-    ? `### Files with findings\n\n${fileIssueSummary}`
-    : "";
-
-  const summaryMd = [
-    `## <img src="${LOGO_URL}" width="28" height="28" alt="${COMPANY_NAME}" align="absmiddle" /> ${BOT_NAME}`,
-    "",
-    ({
-      approve: "✅ **Approve** — no blocking issues.",
-      comment: "💬 **Comment** — please review the notes below.",
-      request_changes: "🛑 **Changes required** — critical rule violations found.",
-    } as Record<string, string>)[verdict],
-    "",
-    `**Findings**: ${badge}`,
-    "",
-    aiResult.summary || "_(no additional summary)_",
-    ...(fileIssueSection ? ["", fileIssueSection] : []),
-    "",
-    "---",
-    `<sub>Reviewed by **${COMPANY_NAME}** · Platform: **${platformLabel}** · AI: Gemini · Scanner: ${
-      scannerFindings.length
-    } · AI: ${aiResult.findings?.length || 0}</sub>`,
-  ].join("\n");
+  const { comments, summaryMd } = renderReviewOutput({
+    findings: allFindings, scannerCount, renderComment,
+    summary: aiResult.summary, verdict, platform: platformLabel,
+    revision: reportScope?.revision, partial: reportScope?.partial,
+  });
 
   return {
     allFindings,
     comments,
     summaryMd,
     verdict,
-    scannerFindings,
+    scannerFindings: allFindings.slice(0, scannerCount),
     aiResult,
     /** AI-suggested replacement title, cleaned for direct GitHub PR use. */
     suggestedPrTitle: (typeof aiResult.prTitle === "string"

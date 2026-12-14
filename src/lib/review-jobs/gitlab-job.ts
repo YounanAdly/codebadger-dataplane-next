@@ -45,7 +45,7 @@ export function createGitLabAdapter(spec: ReviewJobSpec): ProviderReviewAdapter 
       const creds = await credsPromise;
       const diff = await fetchMrDiff(creds, projectId, mrIid);
       const limited = diff.length > 50_000 ? diff.slice(0, 50_000) + "\n\n[...truncated...]" : diff;
-      return { diff: limited };
+      return { diff: limited, partial: limited !== diff };
     },
 
     async fetchPrMetadata() {

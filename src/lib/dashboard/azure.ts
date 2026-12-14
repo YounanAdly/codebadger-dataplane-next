@@ -6,7 +6,8 @@
 // resolved through the Control Plane credentials endpoint.
 
 import { getAzureDevOpsToken } from "../control-plane.ts";
-import { FINGERPRINT_REGEX, isSummaryComment, severityCountsFromBody } from "../branding.ts";
+import { isSummaryComment, reviewMetrics } from "../branding.ts";
+import { dashboardReview, type DashboardReview, type InlineNote } from "./review.ts";
 
 const API_VERSION = "7.1-preview.1";
 
@@ -76,32 +77,10 @@ export interface AzurePrRow {
   updatedAt: string;
   createdByBot: boolean;
   verdict: string; // success | failure | comment | pending
-  findings: number;
+  findings: number | null;
   /** Per-severity totals parsed from the bot summary badge. */
   severityCounts: Record<string, number>;
   reviewDate: string;
-}
-
-function verdictFromBody(body: string): string {
-  if (body.includes("Changes required")) return "failure";
-  if (body.includes("Approve")) return "success";
-  if (body.includes("Findings")) return "comment";
-  return "pending";
-}
-
-function findingsCount(body: string): number {
-  const m = body.match(
-    /🛑 (\d+) critical|⚠️ (\d+) high|🟡 (\d+) medium|🔵 (\d+) low|ℹ️ (\d+)/g
-  );
-  if (!m) return 0;
-  return m.reduce((s: number, x: string) => {
-    const n = parseInt(x.replace(/[^0-9]/g, ""), 10);
-    return s + (isNaN(n) ? 0 : n);
-  }, 0);
-}
-
-function hasBotMarker(body: string): boolean {
-  return isSummaryComment(body);
 }
 
 /** Recent PRs with Codrevia review verdicts (threads summary comment). */
@@ -115,7 +94,7 @@ export async function listAzurePullRequests(
   const rows: AzurePrRow[] = [];
   for (const pr of prs) {
     let verdict = "pending";
-    let count = 0;
+    let count: number | null = null;
     let reviewDate = "";
     let createdByBot = false;
     let severityCounts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
@@ -125,11 +104,9 @@ export async function listAzurePullRequests(
         const first = (t.comments || [])[0];
         if (!first) continue;
         const text = first.content || "";
-        if (hasBotMarker(text)) {
+        if (isSummaryComment(text)) {
           createdByBot = true;
-          verdict = verdictFromBody(text);
-          count = findingsCount(text);
-          severityCounts = severityCountsFromBody(text);
+          ({ verdict, findings: count, severityCounts } = reviewMetrics(text));
           reviewDate = first.publishedDate || "";
           break;
         }
@@ -156,15 +133,6 @@ export async function listAzurePullRequests(
   return rows;
 }
 
-export interface AzureFinding {
-  severity: string;
-  title: string;
-  explanation: string;
-  suggestion: string | null;
-  path: string;
-  line: number;
-}
-
 export interface AzurePrDetail {
   id: number;
   title: string;
@@ -174,8 +142,20 @@ export interface AzurePrDetail {
   state: string;
   creationDate: string;
   webUrl: string;
-  summaryBody: string | null;
-  findings: AzureFinding[];
+  review: DashboardReview;
+}
+
+interface AzureThread {
+  id: number;
+  isDeleted?: boolean;
+  comments?: Array<{ id: number; content?: string; isDeleted?: boolean }>;
+  threadContext?: {
+    filePath?: string;
+    rightFileStart?: { line: number };
+    rightFileEnd?: { line: number };
+    leftFileStart?: { line: number };
+    leftFileEnd?: { line: number };
+  };
 }
 
 /** One PR + its Codrevia summary comment and inline findings. */
@@ -194,49 +174,34 @@ export async function getAzurePullRequestDetail(
   )}/_git/${encodeURIComponent(ctx.repoName)}/pullrequest/${prId}`;
 
   let summaryBody: string | null = null;
-  const findings: AzureFinding[] = [];
+  const notes: InlineNote[] = [];
+  const warnings: string[] = [];
   try {
-    const threads = await ado(ctx, `/pullrequests/${prId}/threads`);
-    for (const t of threads.value || []) {
+    const threads = await ado<{ value: AzureThread[] }>(ctx, `/pullrequests/${prId}/threads`);
+    if (!Array.isArray(threads?.value)) throw new Error("Invalid Azure DevOps threads response");
+    for (const t of threads.value) {
+      if (t.isDeleted) continue;
       for (const c of t.comments || []) {
+        if (c.isDeleted) continue;
         const body = c.content || "";
-        if (hasBotMarker(body) && !summaryBody) {
+        if (isSummaryComment(body) && !summaryBody) {
           summaryBody = body;
           continue;
         }
-        const fp = FINGERPRINT_REGEX.exec(body);
-        if (!fp) continue;
-        const sevChar = body.match(/(🛑|⚠️|🟡|🔵|ℹ️)/)?.[1];
-        const severity =
-          sevChar === "🛑" ? "critical" : sevChar === "⚠️" ? "high" : sevChar === "🟡" ? "medium" : sevChar === "🔵" ? "low" : "info";
-        const title = body.match(/—\s*(.+?)(?:\n|$)/)?.[1]?.trim() || "Finding";
-        let explanation = body
-          .replace(/[🛑⚠️🟡🔵ℹ️]/g, "")
-          .replace(/—.*/, "")
-          .replace(/\*\*(?:CRITICAL|HIGH|MEDIUM|LOW|INFO)\*\*/gi, "")
-          .replace(/📖 _.+?_/g, "")
-          .replace(/(?:🦡|🛡️) _.+?_/g, "")
-          .replace(/<!--.*?-->/g, "")
-          .replace(/\n{2,}/g, "\n")
-          .trim();
-        explanation = explanation.split("```suggestion")[0].trim();
-        const suggestion = body.match(/```suggestion\s*([\s\S]*?)```/)?.[1]?.trim() || null;
-        findings.push({
-          severity,
-          title,
-          explanation: explanation || title,
-          suggestion,
-          path: (t.threadContext?.filePath || "").replace(/^\//, ""),
-          line: t.threadContext?.rightFileStart?.line || 0,
+        const position = t.threadContext;
+        const left = !position?.rightFileStart && !!position?.leftFileStart;
+        notes.push({
+          key: `ADO-${t.id}-${c.id}`, body, left,
+          path: (position?.filePath || "").replace(/^\//, ""),
+          line: position?.rightFileStart?.line ?? position?.leftFileStart?.line,
+          endLine: left ? position?.leftFileEnd?.line : position?.rightFileEnd?.line,
+          href: `${webUrl}?discussionId=${t.id}`,
         });
       }
     }
   } catch {
-    /* threads are cosmetic */
+    warnings.push("Azure DevOps threads could not be fully loaded. The report may be incomplete.");
   }
-
-  const order: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
-  findings.sort((a, b) => (order[a.severity] ?? 9) - (order[b.severity] ?? 9));
 
   return {
     id: pr.pullRequestId,
@@ -247,8 +212,7 @@ export async function getAzurePullRequestDetail(
     state: pr.status || "unknown",
     creationDate: pr.creationDate || "",
     webUrl,
-    summaryBody,
-    findings,
+    review: dashboardReview(summaryBody, notes, warnings),
   };
 }
 

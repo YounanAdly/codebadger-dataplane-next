@@ -17,6 +17,7 @@ Independent, self-contained instruction packages under `.github/instructions/ang
 - .github/instructions/angular/error-handling.instructions.md — centralized error handling, translated toasts, no swallowed failures
 - .github/instructions/angular/formly-forms.instructions.md — JSON-driven Formly forms, registered custom types, validators
 - .github/instructions/angular/i18n.instructions.md — ngx-translate keys, en/ar parity, RTL
+- .github/instructions/angular/security.instructions.md — Angular XSS/DomSanitizer, CSRF/XSRF, cookie auth, SSR isolation, and CSP
 - .github/instructions/angular/shared-reuse.instructions.md — reuse-first inventory check, standalone component conventions
 - .github/instructions/angular/styling-themes.instructions.md — design tokens, theme variables, RTL-safe layout, motion
 

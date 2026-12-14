@@ -106,12 +106,14 @@ function extractChangedContracts(diff: string): Array<{ line: number; text: stri
       const isTypedField = /^(?:(?:final|const|var|static|late|public|private|protected)\s+)+(?:[A-Za-z_$][\w$.<>?,\[\]&|]*\s+)?[A-Za-z_$][\w$]*\s*(?:=|;)/.test(text);
       const isBehaviorEvidence = !/^(?:if|for|while|switch|catch|return|throw|assert)\s*\(/.test(text) &&
         /\b(?:await|return|throw|new)\b|=>|[A-Za-z_$][\w$.]*\s*\(/.test(text);
-      if (text && (isImportOrExport || isNamedDeclaration || isTypedMember || isTypedField || isBehaviorEvidence)) {
+      const isSecurityContract =
+        /\b(?:authorize|authenticate|requireAuth|requireUser|isAuthenticated|verifyToken|jwt\.(?:verify|sign|decode)|@Authorize|@PreAuthorize|@router\.|router\.(?:get|post|put|patch|delete|use)|app\.(?:get|post|put|patch|delete|use)|cors\(|csrf|dangerouslySetInnerHTML|innerHTML|\$queryRaw|executeQuery|FromSqlRaw|execSync|subprocess|pickle\.|fetch\(|axios\.|sendFile|readFile|setHeader|redirect\()\b/i.test(text);
+      if (text && (isImportOrExport || isNamedDeclaration || isTypedMember || isTypedField || isBehaviorEvidence || isSecurityContract)) {
         const key = `${newLineNumber}:${text}`;
         if (!seen.has(key)) {
           seen.add(key);
           contracts.push({ line: newLineNumber, text: text.slice(0, 220) });
-          if (contracts.length >= 4) break;
+          if (contracts.length >= 6) break;
         }
       }
     } else {

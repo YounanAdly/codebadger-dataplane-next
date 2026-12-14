@@ -81,7 +81,7 @@ export interface ProviderReviewAdapter {
   /** Current provider refs, or null when the provider API is unavailable. */
   fetchCurrentRefs(): Promise<{ headSha: string; baseSha?: string; startSha?: string; iterationId?: number } | null>;
   /** Build the diff (and load project rules) for the given refs. */
-  buildDiff(refs: { headSha: string; baseSha?: string }): Promise<{ diff: string; projectRules?: ProjectRuleFile[] }>;
+  buildDiff(refs: { headSha: string; baseSha?: string }): Promise<{ diff: string; partial?: boolean; projectRules?: ProjectRuleFile[] }>;
   /** PR metadata for the review prompt. */
   fetchPrMetadata(): Promise<{ title: string; user: string; body: string | null }>;
   /** Idempotent publish — replace-mode summaries + marker-guarded inlines. */
@@ -433,6 +433,7 @@ export async function runReviewJob(ctx: ReviewJobContext): Promise<ReviewJobOutc
         diff,
         fakePr: { title: fakePr.title, user: { login: fakePr.user }, body: fakePr.body },
         renderComment: adapter.renderComment,
+        reportScope: { revision: refs.headSha, partial: built.partial },
         projectRules: built.projectRules ?? [],
         trace: spec.traceId ? { traceId: spec.traceId, reviewFingerprint: revisionFingerprint } : undefined,
         hooks,

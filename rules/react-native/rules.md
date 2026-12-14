@@ -2,6 +2,10 @@
 
 Apply when the pull request touches React Native code: `package.json` with `react-native`, `android/`, `ios/`, RN components.
 
+## Instruction files
+
+- .github/instructions/react-native/security.instructions.md — React Native MASVS security: Keychain/Keystore storage, bundle secrets, WebView, deep links, and TLS
+
 1. Never use `dangerouslySetInnerHTML` / `WebView` with untrusted content without sanitization.
 2. Always provide stable `key` props on mapped elements.
 3. Use `FlatList` / `SectionList` / `FlashList` for long lists — never `.map()` over large arrays in `ScrollView`.

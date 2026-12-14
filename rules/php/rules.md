@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/php
 
 - .github/instructions/php/php.instructions.md — language correctness: strict comparisons, error handling, untrusted deserialization, coercion traps
 - .github/instructions/php/frameworks.instructions.md — Laravel/Symfony: authorization, mass assignment, ORM N+1, queues, CSRF
+- .github/instructions/php/security.instructions.md — security: SQL/command injection, unserialize/LFI/XXE, strict auth comparisons, Blade/Twig XSS, uploads, TLS
 - .github/instructions/php/testing.instructions.md — PHPUnit/Pest behavior assertions with the project's stack
 
 ## Baseline rules (always loaded)

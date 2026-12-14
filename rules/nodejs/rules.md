@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/nod
 
 - .github/instructions/nodejs/nodejs.instructions.md — runtime & async: awaited/handled promises, event-loop safety, streams, child processes
 - .github/instructions/nodejs/api-server.instructions.md — HTTP layer: auth, validation, parameterized queries, safe errors, bounded endpoints
+- .github/instructions/nodejs/security.instructions.md — security: SQL/NoSQL/command injection, SSRF, path traversal, prototype pollution, JWT/crypto/TLS, AI/LLM safety
 
 ## Baseline rules (always loaded)
 

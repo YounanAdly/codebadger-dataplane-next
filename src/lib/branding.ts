@@ -51,6 +51,8 @@ export function formatLogoBadge(size: number = 28): string {
 export function severityCountsFromBody(body: string): Record<string, number> {
   const counts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   if (!body) return counts;
+  // Only the overall badge is authoritative. Do not count sub-totals or quoted review text.
+  const badge = body.match(/^\*\*Findings\*\*:([^\r\n]*)/m)?.[1] ?? body;
   for (const [sev, emoji] of [
     ["critical", "🛑"],
     ["high", "⚠️"],
@@ -58,10 +60,22 @@ export function severityCountsFromBody(body: string): Record<string, number> {
     ["low", "🔵"],
     ["info", "ℹ️"],
   ] as const) {
-    const m = body.match(new RegExp(`${emoji}\\s+(\\d+)\\s+${sev}`));
+    const m = badge.match(new RegExp(`${emoji}\\s+(\\d+)\\s+${sev}`));
     if (m) counts[sev] = parseInt(m[1], 10) || 0;
   }
   return counts;
+}
+
+export function reviewMetrics(body: string) {
+  const header = body.split("**Findings**:", 1)[0];
+  const decision = header.match(/^(?:✅|💬|🛑)?[ \t]*\*\*(Approve|Changes required|Comment)\*\*/m)?.[1];
+  const verdict = decision === "Changes required" ? "failure" : decision === "Approve" ? "success"
+    : decision === "Comment" || body.includes("**Findings**:") ? "comment" : "pending";
+  const severityCounts = severityCountsFromBody(body);
+  const badge = body.match(/^\*\*Findings\*\*:([^\r\n]*)/m)?.[1] ?? "";
+  const unrated = Number(badge.match(/• (\d+) unrated/)?.[1] ?? 0);
+  const total = Object.values(severityCounts).reduce((sum, value) => sum + value, unrated);
+  return { verdict, severityCounts, findings: total || (badge.includes("No findings.") ? 0 : null) };
 }
 
 /**

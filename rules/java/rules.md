@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/jav
 
 - .github/instructions/java/java.instructions.md — language correctness: exceptions, try-with-resources, equals/hashCode, concurrency, java.time
 - .github/instructions/java/spring.instructions.md — Spring: transactions (proxy/self-invocation), bean scopes, JPA N+1, security config, secrets
+- .github/instructions/java/security.instructions.md — security: SQL/SpEL/JNDI/LDAP injection, XXE, deserialization, Spring Security authz, TLS/crypto, Zip Slip
 - .github/instructions/java/testing.instructions.md — JUnit/Mockito behavior assertions with the project's stack
 
 ## Baseline rules (always loaded)

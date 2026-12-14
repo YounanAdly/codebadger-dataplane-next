@@ -119,7 +119,7 @@ export function parseReviewConfigYaml(raw: string): RepoReviewConfig {
 const ALL_PLATFORM_SET = new Set<string>([
   "angular", "flutter", "kotlin", "react", "nextjs", "react-native",
   "vue", "nodejs", "python", "java", "android", "ios", "dotnet", "go", "php",
-  "ruby", "rust", "sql",
+  "ruby", "rust", "cpp", "sql", "devops",
 ]);
 
 /**

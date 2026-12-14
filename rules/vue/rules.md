@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/vue
 
 - .github/instructions/vue/vue.instructions.md — SFC correctness: reactivity loss via destructuring, v-for keys, v-html, watchers, lifecycle symmetry
 - .github/instructions/vue/state-management.instructions.md — store consistency (Pinia/Vuex/composables), storeToRefs, shared-composable scope, fetch races
+- .github/instructions/vue/security.instructions.md — security: v-html XSS, Nuxt runtimeConfig secret leaks, Nitro API authz, client token storage, open redirects
 - .github/instructions/vue/testing.instructions.md — Vue Test Utils behavior assertions with the project's stack
 
 ## Baseline rules (always loaded)

@@ -3,6 +3,14 @@ This is the Codrevia review data plane.
 For tracing webhook-triggered model requests without logging prompts or diffs,
 see [AI request diagnostics](docs/ai-request-debugging.md).
 
+## Security reports
+
+New review summaries list results already categorized as `security` separately from general findings. The report shows the supplied revision when known, source, severity, location and rule reference. A missing or truncated list is not a clean review.
+
+For GitHub and Azure DevOps, open **Dashboard > Pull Request Reviews > Review > Security report**. Expand an item, enter an evidence reference and record the decision. Confirmed items can be prioritized using five documented impact and control ratings. Resolution requires a corrective action and verification record. Use **Download Markdown** before leaving: this is a browser-only draft, not a change to the pull request or control-plane validation status. Do not put secrets or customer data in the notes.
+
+See [report semantics, scoring, limitations and verification](SECURITY_REMEDIATION_IMPROVEMENTS_REPORT.md).
+
 ## Local CLI reviews
 
 `POST /api/local-review` runs the existing scanner and AI review pipeline on changes supplied by the Codrevia CLI through the control plane. It does not require a pushed branch or a pull request and does not post comments to GitHub or Azure DevOps.

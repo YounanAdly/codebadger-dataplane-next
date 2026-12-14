@@ -11,10 +11,9 @@ import {
   FINGERPRINT_REGEX,
   hasBotFooter,
   isSummaryComment,
-  isValidSuggestion,
 } from "../branding.ts";
 import { getGithubToken } from "../control-plane.ts";
-import { fingerprintOf } from "../reviewer-core/review-runner.ts";
+import { renderCommentBody, type ReportFinding } from "../reviewer-core/review-runner.ts";
 
 export async function makeOctokit(): Promise<Octokit> {
   const token = await getGithubToken();
@@ -34,28 +33,8 @@ function isBotInlineComment(body?: string): boolean {
 
 // ── Comment rendering ──
 
-export function renderComment(f: any): string {
-  const icons: Record<string, string> = {
-    critical: "🛑",
-    high: "⚠️",
-    medium: "🟡",
-    low: "🔵",
-    info: "ℹ️",
-  };
-  const parts = [
-    `${icons[f.severity] || "•"} **${(f.severity || "info").toUpperCase()} · ${
-      f.category || "rule"
-    }** — ${f.title}`,
-    "",
-    f.explanation,
-  ];
-  if (f.ruleRef) parts.push("", `📖 _${f.ruleRef}_`);
-  if (f.suggestion && isValidSuggestion(f.suggestion, f.file)) {
-    parts.push("", "```suggestion", f.suggestion, "```");
-  }
-  parts.push("", `🛡️ _AI reviewer — ${BOT_NAME}_`);
-  parts.push(`<!-- codrevia-ai-review-fp:${fingerprintOf(f)} -->`);
-  return parts.join("\n");
+export function renderComment(f: ReportFinding): string {
+  return renderCommentBody(f, "github");
 }
 
 // ── Cleanup old bot comments (replace mode) ──
@@ -122,6 +101,13 @@ export async function postSummary(
 
 // ── Post inline review ──
 
+export function githubReviewComment(c: { file: string; line: number; endLine?: number | null; body: string }) {
+  const base = { path: c.file, body: c.body, side: "RIGHT" as const };
+  return c.endLine && c.endLine > c.line
+    ? { ...base, start_line: c.line, start_side: "RIGHT" as const, line: c.endLine }
+    : { ...base, line: c.line };
+}
+
 export async function postReview(
   octokit: Octokit,
   owner: string,
@@ -145,17 +131,7 @@ export async function postReview(
   const payload = {
     commit_id: headSha,
     event: "COMMENT" as const,
-    comments: comments.map((c) => {
-      const base = { path: c.file, body: c.body, side: "RIGHT" as const };
-      if (c.endLine && c.endLine > c.line)
-        return {
-          ...base,
-          start_line: c.line,
-          start_side: "RIGHT" as const,
-          line: c.endLine,
-        };
-      return { ...base, line: c.line };
-    }),
+    comments: comments.map(githubReviewComment),
   };
 
   try {

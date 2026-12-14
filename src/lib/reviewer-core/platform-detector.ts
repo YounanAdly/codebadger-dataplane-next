@@ -27,13 +27,15 @@ export type Platform =
   | "php"
   | "ruby"
   | "rust"
+  | "cpp"
   | "sql"
+  | "devops"
   | "generic";
 
 export const ALL_PLATFORMS: Platform[] = [
   "angular", "flutter", "kotlin", "react", "nextjs", "react-native",
   "vue", "nodejs", "python", "java", "android", "ios", "dotnet", "go", "php",
-  "ruby", "rust", "sql",
+  "ruby", "rust", "cpp", "sql", "devops",
 ];
 
 /** Platforms below this confidence are ignored; at 0 we fall back to `generic`. */
@@ -271,9 +273,47 @@ const PLATFORM_SIGNATURES: PlatformPattern[] = [
     patterns: [/\.rs$/],
   },
   {
+    platform: "cpp",
+    weight: 5,
+    patterns: [
+      /(^|\/)CMakeLists\.txt$/,
+      /(^|\/)meson\.build$/,
+      /(^|\/)conanfile\.(?:txt|py)$/,
+      /(^|\/)vcpkg\.json$/,
+    ],
+  },
+  {
+    platform: "cpp",
+    weight: 2,
+    patterns: [/\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx)$/],
+  },
+  {
     platform: "sql",
     weight: 2,
     patterns: [/\.sql$/],
+  },
+  {
+    platform: "devops",
+    weight: 5,
+    patterns: [
+      /(^|\/)Dockerfile(\.[^/]+)?$/i,
+      /(^|\/)docker-compose[^/]*\.ya?ml$/i,
+      /(^|\/)\.github\/workflows\/[^/]+\.ya?ml$/i,
+      /(^|\/)azure-pipelines[^/]*\.ya?ml$/i,
+      /(^|\/)\.gitlab-ci\.ya?ml$/i,
+      /(^|\/)Chart\.ya?ml$/i,
+      /(^|\/)nginx\.conf$/i,
+      /\.tf$/i,
+      /\.tfvars$/i,
+    ],
+  },
+  {
+    platform: "devops",
+    weight: 2,
+    patterns: [
+      /(^|\/)(?:k8s|kubernetes|manifests|helm|charts|terraform|infra|infrastructure)\/.+\.(?:ya?ml|tf|hcl|json)$/i,
+      /(^|\/)\.dockerignore$/i,
+    ],
   },
 ];
 

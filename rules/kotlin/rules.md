@@ -2,6 +2,10 @@
 
 Apply when the pull request touches Kotlin code: `.kt`/`.kts` files, `build.gradle.kts`.
 
+## Instruction files
+
+- .github/instructions/kotlin/security.instructions.md — Kotlin backend & Android security: SQLi, Ktor/Spring authz, deserialization, WebView, PendingIntent, and secrets
+
 1. No main-thread I/O — use coroutines with `Dispatchers.IO` (when Android) or proper dispatchers.
 2. Use Kotlin null safety (`?.`, `?:`); `!!` only when guaranteed non-null.
 3. No hardcoded secrets — use `BuildConfig` or encrypted storage.

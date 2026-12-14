@@ -13,6 +13,7 @@ Independent, self-contained instruction packages under `.github/instructions/go/
 - .github/instructions/go/go.instructions.md — language correctness: error wrapping/comparison, context flow, defer placement, struct tags
 - .github/instructions/go/concurrency.instructions.md — goroutine leaks, channel ownership/closing, data races, lock discipline
 - .github/instructions/go/http-services.instructions.md — net/http services: server timeouts, bounded bodies, outbound client timeouts, safe errors
+- .github/instructions/go/security.instructions.md — security: SQL/command injection, TLS/crypto, path traversal/Zip Slip, SSRF, html/template XSS
 - .github/instructions/go/testing.instructions.md — table-driven deterministic tests with the project's helpers
 
 ## Baseline rules (always loaded)

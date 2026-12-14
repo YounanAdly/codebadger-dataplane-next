@@ -272,10 +272,13 @@ async function handlePush(payload: any, startedAt: number) {
       const fakePr = { title: `Push to ${branchName}`, user: { login: payload.pusher?.name || "unknown" }, body: payload.commits?.map((c: any) => `- ${c.message}`).join("\n") || "" };
       const limitedDiff = diff.length > 50000 ? diff.slice(0, 50000) + "\n\n[...truncated...]" : diff;
 
-      const result = await executeReview({ diff: limitedDiff, fakePr, renderComment });
+      const result = await executeReview({
+        diff: limitedDiff, fakePr, renderComment,
+        reportScope: { revision: headSha, partial: limitedDiff !== diff },
+      });
 
-      for (const c of result.allFindings.filter((f) => f.file && !f.file.startsWith("("))) {
-        await postCommitComment(octokit, owner, repo, headSha, c.file, c.line, renderComment(c));
+      for (const c of result.comments) {
+        await postCommitComment(octokit, owner, repo, headSha, c.file, c.line, c.body);
       }
 
       const conclusion = result.verdict === "request_changes" ? "failure" : "success";

@@ -12,6 +12,7 @@ Independent, self-contained instruction packages under `.github/instructions/nex
 
 - .github/instructions/nextjs/nextjs.instructions.md — server/client boundaries, RSC correctness, metadata, loading/error boundaries, hydration safety
 - .github/instructions/nextjs/data.instructions.md — route handlers & server actions: auth, validation, caching/revalidation, safe errors
+- .github/instructions/nextjs/security.instructions.md — security: Server Action/Route Handler authz, NEXT_PUBLIC_ secret leaks, RSC projection, open redirects, SSRF, cache isolation
 
 ## Baseline rules (always loaded)
 

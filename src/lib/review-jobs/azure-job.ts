@@ -11,10 +11,9 @@ import { createUnifiedFileDiff } from "../reviewer-core/unified-diff.ts";
 import { isProjectRulePath, MAX_PROJECT_RULE_FILE_BYTES, MAX_PROJECT_RULE_FILES, PROJECT_RULES_DIR, type ProjectRuleFile } from "../reviewer-core/project-rules.ts";
 import { getAzureDevOpsToken } from "../control-plane.ts";
 import {
-  COMPANY_NAME, BOT_NAME, BOT_ROLE, LOGO_URL, SUMMARY_MARKER, FINGERPRINT_REGEX,
-  hasBotFooter, isSummaryComment, isValidSuggestion,
+  COMPANY_NAME, SUMMARY_MARKER, FINGERPRINT_REGEX, hasBotFooter, isSummaryComment,
 } from "../branding.ts";
-import { fingerprintOf } from "../reviewer-core/review-runner.ts";
+import { renderCommentBody, type ReportFinding } from "../reviewer-core/review-runner.ts";
 import type { ProviderReviewAdapter, ReviewJobSpec } from "./runner.ts";
 import type { TitleProviderOps } from "./title-operation.ts";
 
@@ -22,20 +21,8 @@ const API_VERSION = "7.1-preview.1";
 
 let adoAuth: { header: string; organization: string } = { header: "", organization: process.env.AZURE_DEVOPS_ORG || "" };
 
-export function renderComment(f: any) {
-  const icons: Record<string, string> = { critical: "🛑", high: "⚠️", medium: "🟡", low: "🔵", info: "ℹ️" };
-  const icon = icons[f.severity] || "•";
-  const severity = (f.severity || "info").toUpperCase();
-  const category = f.category || "rule";
-  const parts = [`### ${icon} ${severity} — ${f.title}`, ``, `**Category:** \`${category}\``];
-  if (f.ruleRef) parts.push(`**Rule:** \`${f.ruleRef}\``);
-  parts.push(``, f.explanation);
-  if (f.suggestion && isValidSuggestion(f.suggestion, f.file)) {
-    parts.push(``, `**Suggested fix:**`, "```suggestion", f.suggestion, "```");
-  }
-  parts.push(``, `---`, `<sub>🛡️ ${BOT_ROLE} — ${COMPANY_NAME}</sub>`);
-  parts.push(`<!-- codrevia-ai-review-fp:${fingerprintOf(f)} -->`);
-  return parts.join("\n");
+export function renderComment(f: ReportFinding) {
+  return renderCommentBody(f, "azure");
 }
 
 function isBotInlineContent(content?: string) {
@@ -335,7 +322,7 @@ export function createAzureAdapter(spec: ReviewJobSpec): ProviderReviewAdapter {
         }
       } catch { /* rules are optional */ }
 
-      return { diff: out.join("\n"), projectRules };
+      return { diff: out.join("\n"), projectRules, partial: out.length < fileEntries.length };
     },
 
     async fetchPrMetadata() {
@@ -346,18 +333,17 @@ export function createAzureAdapter(spec: ReviewJobSpec): ProviderReviewAdapter {
      *  summary carrying the marker → PR status pill. */
     async publishToProvider({ result, marker }) {
       await ensureCredentials();
-      let summaryThreadId: unknown;
       try { await cleanupOldBotThreads(); } catch (e: any) {
         console.warn(`[azure-job] old-thread cleanup failed, posting anyway: ${e.message}`);
       }
-      for (const f of result.allFindings.filter((x: any) => x.file && !x.file.startsWith("("))) {
+      for (const f of result.comments) {
         try {
-          await postPrThread(renderComment(f), f.file, f.line, f.endLine);
+          await postPrThread(f.body, f.file, f.line, f.endLine ?? undefined);
         } catch (e: any) {
           console.warn(`[azure-job] skip inline ${f.file}:${f.line} → ${e.message}`);
         }
       }
-      summaryThreadId = await postStickySummary(`${result.summaryMd}\n<!-- ${marker} -->`);
+      const summaryThreadId = await postStickySummary(`${result.summaryMd}\n<!-- ${marker} -->`);
       // Final status pill (cosmetic, best-effort).
       try {
         await setPrStatusHelper(projectName, repoId, prId, {

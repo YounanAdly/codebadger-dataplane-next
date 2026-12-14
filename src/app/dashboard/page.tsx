@@ -11,7 +11,7 @@
 import Link from "next/link";
 import { cookies } from "next/headers";
 import { makeOctokit } from "@/lib/providers/github";
-import { isSummaryComment, severityCountsFromBody } from "@/lib/branding";
+import { isSummaryComment, reviewMetrics } from "@/lib/branding";
 import {
   getAzureDashboardContext,
   listAzurePullRequests,
@@ -31,22 +31,6 @@ import { ReviewTrend, type TrendWeek } from "@/components/charts/review-trend";
 import { AccessDeniedView } from "@/components/access-denied";
 
 const GITHUB_REPOSITORY = process.env.GITHUB_REPOSITORY || "";
-
-function verdictFromBody(body: string): string {
-  if (body.includes("Changes required")) return "failure";
-  if (body.includes("Approve")) return "success";
-  if (body.includes("Findings")) return "comment";
-  return "pending";
-}
-
-function findingsCount(body: string): number {
-  const m = body.match(/🛑 (\d+) critical|⚠️ (\d+) high|🟡 (\d+) medium|🔵 (\d+) low|ℹ️ (\d+)/g);
-  if (!m) return 0;
-  return m.reduce((s: number, x: string) => {
-    const n = parseInt(x.replace(/[^0-9]/g, ""), 10);
-    return s + (isNaN(n) ? 0 : n);
-  }, 0);
-}
 
 function relativeTime(dateStr: string): string {
   if (!dateStr) return "—";
@@ -160,7 +144,7 @@ function AnalyticsCards({ rows }: { rows: PrAnalytics[] }) {
           ) : (
             <div className="flex flex-1 items-center">
               <p className="text-sm text-fg-3">
-                No findings recorded — every reviewed pull request came back clean.
+                No rated findings are available in these summaries.
               </p>
             </div>
           )}
@@ -235,10 +219,10 @@ export default async function DashboardPage({
   } catch { /* skip */ }
 
   // PRs
-  let prs: Array<{
+  const prs: Array<{
     number: number; title: string; author: string; avatar: string;
     branch: string; state: string; merged: boolean; updatedAt: string;
-    verdict: string; findings: number; reviewed: boolean;
+    verdict: string; findings: number | null; reviewed: boolean;
     severityCounts: Record<string, number>; reviewDate: string;
   }> = [];
   try {
@@ -247,8 +231,8 @@ export default async function DashboardPage({
     });
     for (const pr of pulls) {
       let verdict = "pending";
-      let count = 0;
-      let reviewDate = pr.updated_at;
+      let count: number | null = null;
+      let reviewDate = "";
       let reviewed = false;
       let severityCounts: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
       try {
@@ -257,9 +241,7 @@ export default async function DashboardPage({
         });
         const bot = comments.find((c) => isSummaryComment(c.body || ""));
         if (bot) {
-          verdict = verdictFromBody(bot.body || "");
-          count = findingsCount(bot.body || "");
-          severityCounts = severityCountsFromBody(bot.body || "");
+          ({ verdict, findings: count, severityCounts } = reviewMetrics(bot.body || ""));
           reviewDate = bot.created_at;
           reviewed = true;
         }
@@ -419,7 +401,7 @@ export default async function DashboardPage({
                           </td>
                           <td className="px-5 py-3"><VerdictBadge verdict={pr.verdict} /></td>
                           <td className="px-5 py-3">
-                            {pr.findings > 0 ? (
+                            {pr.findings === null ? "—" : pr.findings > 0 ? (
                               <span className="inline-flex min-w-6 justify-center rounded-md bg-accent-soft px-1.5 py-0.5 text-xs font-semibold tabular-nums text-accent">
                                 {pr.findings}
                               </span>
@@ -777,7 +759,7 @@ async function azureDashboard(
                           </td>
                           <td className="px-5 py-3"><VerdictBadge verdict={pr.verdict} /></td>
                           <td className="px-5 py-3">
-                            {pr.findings > 0 ? (
+                            {pr.findings === null ? "—" : pr.findings > 0 ? (
                               <span className="inline-flex min-w-6 justify-center rounded-md bg-accent-soft px-1.5 py-0.5 text-xs font-semibold tabular-nums text-accent">
                                 {pr.findings}
                               </span>
