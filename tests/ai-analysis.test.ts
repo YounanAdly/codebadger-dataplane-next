@@ -119,6 +119,52 @@ test("analysis keeps real findings and records dropped ones", async () => {
   }
 });
 
+test("a resumed architecture stage reuses its saved context without a request", async () => {
+  const dir = repo();
+  try {
+    const calls: string[] = [];
+    const transport = async (request: { stage: string }) => {
+      calls.push(request.stage);
+      return JSON.stringify({ findings: [], summary: "ok" });
+    };
+    const stages: any[] = [];
+    const result = await runAiAnalysis({
+      targetDir: dir,
+      consent: true,
+      transport: transport as any,
+      maxBatches: 1,
+      resumeStageIds: ["ai:architecture"],
+      resumedArchitecture: { summary: "saved view", trustBoundaries: ["http"], sensitiveOperations: ["db"] },
+      persistStage: (stage: any) => stages.push(stage),
+    });
+    assert.deepEqual(calls, ["module"], "the architecture request is not repeated");
+    assert.equal(result.architecture?.summary, "saved view");
+    assert.ok(result.stages.some((stage) => stage.id === "ai:architecture" && stage.status === "completed"));
+    // A missing saved context is reported as null, never invented.
+    const without = await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 0, resumeStageIds: ["ai:architecture"] });
+    assert.equal(without.architecture, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the architecture stage saves its structured context on the stage record", async () => {
+  const dir = repo();
+  try {
+    const stages: any[] = [];
+    const transport = async (request: { stage: string }) => request.stage === "architecture"
+      ? JSON.stringify({ summary: "nextjs app", trustBoundaries: ["http"], sensitiveOperations: ["db"] })
+      : JSON.stringify({ findings: [] });
+    await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 1, persistStage: (stage: any) => stages.push(stage) });
+    const completed = stages.filter((stage) => stage.id === "ai:architecture" && stage.status === "completed");
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].architecture.summary, "nextjs app");
+    assert.deepEqual(completed[0].architecture.trustBoundaries, ["http"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a failed AI stage is isolated and does not retry", async () => {
   const dir = repo();
   try {

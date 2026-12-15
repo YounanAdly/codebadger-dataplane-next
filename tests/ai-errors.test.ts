@@ -8,6 +8,7 @@ import {
   classifyTransportFailure,
   parseGeminiQuota,
   parseRetryAfterHeader,
+  sanitizeProviderErrorDetail,
 } from "../src/lib/reviewer-core/ai-errors.ts";
 import {
   chooseThinkingLevel,
@@ -50,6 +51,45 @@ test("429: Gemini zero/daily quota is permanent, per-minute throttling is retrya
   assert.equal(classifyHttpFailure("openai", 429, JSON.stringify({ error: { code: "insufficient_quota" } }), headers()).retryable, false);
   assert.equal(classifyHttpFailure("openai", 429, "{}", headers("3")).retryAfterMs, 3000);
   assert.equal(parseGeminiQuota("not json").daily, false);
+});
+
+test("sanitizeProviderErrorDetail: truncates to max 500 chars", () => {
+  const long = "word ".repeat(200);
+  const out = sanitizeProviderErrorDetail(long, 500);
+  assert.ok(out.length <= 501, `length ${out.length}`);
+  assert.ok(out.endsWith("…"));
+});
+
+test("sanitizeProviderErrorDetail: redacts credentials and keys", () => {
+  const body = '{"error":{"message":"bad","api_key":"SECRET123","token":"TOK456"}}';
+  const out = sanitizeProviderErrorDetail(body, 500);
+  assert.ok(!out.includes("SECRET123"));
+  assert.ok(!out.includes("TOK456"));
+  assert.ok(out.includes("[redacted]"));
+});
+
+test("sanitizeProviderErrorDetail: redacts long opaque strings", () => {
+  const key = "A".repeat(40);
+  const out = sanitizeProviderErrorDetail(`error: ${key}`, 500);
+  assert.ok(!out.includes(key));
+  assert.ok(out.includes("[redacted]"));
+});
+
+test("sanitizeProviderErrorDetail: empty input returns empty", () => {
+  assert.equal(sanitizeProviderErrorDetail(""), "");
+  assert.equal(sanitizeProviderErrorDetail(null as any), "");
+});
+
+test("sanitizeProviderErrorDetail: 503 detail includes sanitized snippet", () => {
+  const body = '{"error":{"code":503,"message":"model overloaded","status":"UNAVAILABLE"}}';
+  const info = classifyHttpFailure("gemini", 503, body, headers());
+  assert.ok(info.detail.includes("model overloaded"));
+  assert.ok(info.detail.length <= 600);
+});
+
+test("sanitizeProviderErrorDetail: 400 still does not embed body (existing contract)", () => {
+  const info = classifyHttpFailure("gemini", 400, '{"error":{"message":"private source code and credentials"}}', headers());
+  assert.ok(!JSON.stringify(info).includes("private"));
 });
 
 test("classification output never embeds the provider response body", () => {

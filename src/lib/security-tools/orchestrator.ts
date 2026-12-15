@@ -35,7 +35,8 @@ import { runGitleaks } from "./adapters/gitleaks.ts";
 import { runOsvScanner } from "./adapters/osv-scanner.ts";
 import { correlateFindings } from "./finding-correlator.ts";
 import { mapWithConcurrency, planConcurrency, snapshotResources } from "./resource-manager.ts";
-import { LocalJournal, readJournal, checkResumeCompatibility } from "./local-journal.ts";
+import { LocalJournal, readJournal, checkResumeCompatibility, type StageArchitecture } from "./local-journal.ts";
+import type { AiTransport } from "./ai-analysis.ts";
 import { runProcess } from "./process-runner.ts";
 import { buildFinding } from "./normalize.ts";
 
@@ -67,6 +68,12 @@ export interface ScanOptions {
   toolRoot?: string;
   /** Skip the native deterministic engine (external-only probing). */
   skipNative?: boolean;
+  /**
+   * Where AI stages run. The CLI passes a server-side transport so the project's
+   * configured provider and credential are used and no local key is needed.
+   * Omitted = the local provider transport.
+   */
+  aiTransport?: AiTransport;
   onProgress?: (event: { batchId: string; status: string; message?: string }) => void;
 }
 
@@ -187,6 +194,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   let resumedBatchFindings: Record<string, NormalizedFinding[]> = {};
   let resumedStageIds = new Set<string>();
   let baselineAiFindings: NormalizedFinding[] = [];
+  let resumedArchitecture: StageArchitecture | null = null;
   let journal: LocalJournal;
   if (options.resume) {
     if (!options.runId) throw new Error("resume needs an explicit --run-id");
@@ -206,28 +214,51 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     const completedStages = Object.values(stages).filter((stage) => stage.status === "completed");
     resumedStageIds = new Set(completedStages.map((stage) => stage.id));
     baselineAiFindings = completedStages.flatMap((stage) => stage.findings ?? []);
-    // Legacy recovery: no stage records but an ai-transmission.json with stage metadata.
-    if (Object.keys(stages).length === 0) {
-      try {
-        const transmissionPath = join(loaded.path, "ai-transmission.json");
-        if (existsSync(transmissionPath)) {
-          const transmission = JSON.parse(readFileSync(transmissionPath, "utf8"));
-          const legacyStages = Array.isArray(transmission?.stages) ? transmission.stages : [];
-          for (const stage of legacyStages) {
-            if (stage?.status === "completed" && typeof stage?.id === "string") {
-              resumedStageIds.add(stage.id);
-            }
-          }
-          // Preserve the original 30 AI findings as an immutable baseline.
-          const aiBatchFindings = loaded.findingsByBatch["ai:review"] ?? [];
-          baselineAiFindings = aiBatchFindings.slice();
-          limitations.push(`legacy run: ${resumedStageIds.size} completed AI stage(s) reused, ${baselineAiFindings.length} baseline AI finding(s) preserved`);
+    // Architecture is a dependency of every module stage. Restore the saved
+    // structured context so resumed modules see the original view.
+    const architectureStage = stages["ai:architecture"];
+    if (architectureStage?.status === "completed") {
+      resumedArchitecture = architectureStage.architecture ?? null;
+    }
+    // Legacy recovery: merge completed stage ids from ai-transmission.json so
+    // that stages completed by an older run are never re-executed, even when
+    // some newer stage records already exist.
+    try {
+      const transmissionPath = join(loaded.path, "ai-transmission.json");
+      if (existsSync(transmissionPath)) {
+        const transmission = JSON.parse(readFileSync(transmissionPath, "utf8"));
+        const legacyStages = Array.isArray(transmission?.stages) ? transmission.stages : [];
+        const legacyCompleted = legacyStages.filter((stage: any) => stage?.status === "completed" && typeof stage?.id === "string");
+        for (const stage of legacyCompleted) {
+          resumedStageIds.add(stage.id);
         }
-      } catch {
-        // ignore unreadable transmission; fall through
+        // Preserve the original AI findings as an immutable baseline when no
+        // stage records exist yet, or when the legacy baseline is larger.
+        const aiBatchFindings = loaded.findingsByBatch["ai:review"] ?? [];
+        if (Object.keys(stages).length === 0 || baselineAiFindings.length < aiBatchFindings.length) {
+          // Merge baseline findings without duplicates.
+          const merged: NormalizedFinding[] = [];
+          const seen = new Set<string>();
+          for (const finding of [...aiBatchFindings, ...baselineAiFindings]) {
+            if (seen.has(finding.fingerprint)) continue;
+            seen.add(finding.fingerprint);
+            merged.push(finding);
+          }
+          baselineAiFindings = merged;
+        }
+        if (Object.keys(stages).length === 0) {
+          limitations.push(`legacy run: ${legacyCompleted.length} completed AI stage(s) reused, ${baselineAiFindings.length} baseline AI finding(s) preserved`);
+        }
       }
-    } else if (completedStages.length > 0) {
+    } catch {
+      // ignore unreadable transmission; fall through
+    }
+    if (Object.keys(stages).length > 0 && completedStages.length > 0) {
       limitations.push(`resumed AI stages: ${completedStages.length} completed, ${Object.values(stages).filter((s) => s.status !== "completed").length} pending/failed`);
+    }
+    // Never pretend the context is available when it was not recorded.
+    if (resumedStageIds.has("ai:architecture") && !resumedArchitecture) {
+      limitations.push("architecture context was not recorded by the earlier run; resumed AI stages continue without it");
     }
     journal = new LocalJournal(
       resolve(options.journalRoot ?? (await import("./local-journal.ts")).defaultJournalRoot()),
@@ -473,8 +504,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   if (aiRequested) {
     if (!options.aiConsent) {
       limitations.push("AI analysis requested without --ai-consent; no source code was transmitted");
-    } else if (!process.env.GEMINI_API_KEY) {
-      limitations.push("AI analysis was authorized but GEMINI_API_KEY is not set in this runtime; no AI call was made");
+    } else if (!options.aiTransport && !process.env.GEMINI_API_KEY) {
+      limitations.push("AI analysis was authorized but no AI transport is available in this runtime; no AI call was made");
     } else {
       await runBatch("ai:review", "ai", null, async () => {
         const { runAiAnalysis } = await import("./ai-analysis.ts");
@@ -485,6 +516,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           localFindings: allFindings,
           model: undefined,
           resumeStageIds: resumedStageIds,
+          resumedArchitecture,
+          transport: options.aiTransport,
           commitSha,
           profile,
           configHash: fingerprint.configHash,

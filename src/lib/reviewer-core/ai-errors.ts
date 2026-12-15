@@ -228,9 +228,29 @@ function jsonErrorFields(body: string): { code: string; type: string; message: s
 }
 
 /**
- * Classify a non-2xx provider response. Never throws; never embeds response
- * text in the result (only the status and a fixed class word).
+ * Classify a non-2xx provider response. Never throws. For HTTP 503 only, a
+ * sanitized, truncated snippet of the response body may be included in `detail`.
  */
+/**
+ * Produce a sanitized, truncated snippet of a provider error response body.
+ * Used only for HTTP 503 diagnostics. Never includes raw request content,
+ * credentials, or source code. Maximum `maxChars` characters.
+ */
+export function sanitizeProviderErrorDetail(body: string, maxChars = 500): string {
+  if (!body || typeof body !== "string") return "";
+  let sanitized = body;
+  // Redact common credential / secret patterns.
+  sanitized = sanitized.replace(/(api[_-]?key|token|authorization|secret|password|bearer)["']?\s*[:=]\s*["']?[^"'\s,}]+/gi, "$1: [redacted]");
+  // Redact long opaque strings that look like keys or tokens (32+ chars).
+  sanitized = sanitized.replace(/\b[A-Za-z0-9_\-]{32,}\b/g, "[redacted]");
+  // Collapse whitespace.
+  sanitized = sanitized.replace(/\s+/g, " ").trim();
+  if (sanitized.length > maxChars) {
+    sanitized = sanitized.slice(0, maxChars) + "…";
+  }
+  return sanitized;
+}
+
 export function classifyHttpFailure(
   provider: string,
   status: number,
@@ -261,12 +281,13 @@ export function classifyHttpFailure(
     return { ...base, errorClass: "provider_overloaded", retryable: true, retryAfterMs: retryAfter || undefined, detail: "provider overloaded (HTTP 529)" };
   }
   if (status === 500 || status === 502 || status === 503 || status === 504) {
+    const sanitized = status === 503 ? sanitizeProviderErrorDetail(body) : "";
     return {
       ...base,
       errorClass: status === 503 ? "provider_unavailable" : "provider_error",
       retryable: true,
       retryAfterMs: retryAfter || undefined,
-      detail: `provider error (HTTP ${status})`,
+      detail: sanitized ? `provider error (HTTP ${status}): ${sanitized}` : `provider error (HTTP ${status})`,
     };
   }
   if (status === 401 || status === 403) {

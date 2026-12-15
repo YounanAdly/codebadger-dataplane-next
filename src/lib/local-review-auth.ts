@@ -7,14 +7,17 @@ import {
 } from "./reviewer-core/security-scoring.ts";
 
 /** A browser/dashboard credential cannot authorize an AI review request. */
-export function verifyLocalReviewSignature({ body, projectId, timestamp, signature, expectedProjectId, secret, now = Date.now() }: {
+export function verifyLocalReviewSignature({ body, projectId, timestamp, signature, expectedProjectId, secret, now = Date.now(), label = "local-review" }: {
   body: string; projectId: string | null; timestamp: string | null; signature: string | null;
   expectedProjectId: string | undefined; secret: string | undefined; now?: number;
+  /** Which Control Plane operation signed this body; a signature for one
+   *  label cannot authorize another. */
+  label?: string;
 }): boolean {
   if (!expectedProjectId || !secret || projectId !== expectedProjectId || !timestamp || !/^\d+$/.test(timestamp) || !signature || !/^[a-f0-9]{64}$/.test(signature)) return false;
   if (Math.abs(Math.floor(now / 1000) - Number(timestamp)) > 60) return false;
   const digest = createHash("sha256").update(body).digest("hex");
-  const expected = createHmac("sha256", secret).update(`local-review:${projectId}:${timestamp}:${digest}`).digest("hex");
+  const expected = createHmac("sha256", secret).update(`${label}:${projectId}:${timestamp}:${digest}`).digest("hex");
   return timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"));
 }
 

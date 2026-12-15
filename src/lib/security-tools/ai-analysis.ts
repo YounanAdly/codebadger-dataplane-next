@@ -16,6 +16,7 @@
  * - a failed stage never removes locally produced scanner findings.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DEFAULT_GEMINI_MODEL } from "../reviewer-core/gemini-model.ts";
@@ -36,10 +37,35 @@ export interface AiTransportRequest {
   system: string;
   user: string;
   stage: AiStage;
+  /** Stable stage id (e.g. "ai:ai-module-3") for server-side execution. */
+  stageId?: string;
 }
 
-/** One request in, one text out. Implementations MUST NOT retry. */
-export type AiTransport = (request: AiTransportRequest) => Promise<string>;
+/** Provider-reported usage for one stage; never estimated. */
+export interface AiStageUsage {
+  reported: boolean;
+  promptTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+}
+
+/**
+ * One request in, one answer out. Implementations MUST NOT retry.
+ * A transport may return plain text (local execution) or text plus the
+ * provider/model/usage that actually ran the stage (server-side execution).
+ */
+export type AiTransportResult = string | {
+  text: string;
+  provider?: string | null;
+  model?: string | null;
+  usage?: AiStageUsage | null;
+  requestId?: string | null;
+};
+
+export type AiTransport = (request: AiTransportRequest) => Promise<AiTransportResult>;
+
+/** Version of the stage instructions; recorded so a resume can be audited. */
+export const AI_PROMPT_VERSION = "codrevia-ai-stage-v1";
 
 export interface AiStageResult {
   id: string;
@@ -67,6 +93,11 @@ export interface AiAnalysisOptions {
   onProgress?: (message: string) => void;
   /** Stage ids already completed and safe to reuse (resume). */
   resumeStageIds?: Iterable<string>;
+  /**
+   * The architecture context saved by a previous run. Required to rebuild the
+   * module prompts on resume without repeating the architecture request.
+   */
+  resumedArchitecture?: AiArchitecture | null;
   /** Persist a stage record at each status transition. */
   persistStage?: (stage: StageRecord) => void;
   onStagePersist?: (stage: StageRecord) => void;
@@ -269,8 +300,33 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   }
 
   const transport = options.transport ?? createGeminiTransport();
+  // Metadata of the most recent transport call, copied into the stage record.
+  let lastExecution: { provider: string | null; model: string | null; usage: AiStageUsage | null; requestId: string | null } | null = null;
+  const runTransport = async (request: AiTransportRequest): Promise<string> => {
+    const answer = await transport(request);
+    if (typeof answer === "string") {
+      lastExecution = null;
+      return answer;
+    }
+    lastExecution = {
+      provider: answer.provider ?? null,
+      model: answer.model ?? null,
+      usage: answer.usage ?? null,
+      requestId: answer.requestId ?? null,
+    };
+    return answer.text;
+  };
   const index = buildRepositoryContextIndex(options.targetDir);
   const batches = planContextBatches(index, { maxBatches: options.maxBatches ?? 12 });
+  // Identifies the analysed source set, so a resume can prove it matches.
+  const contextFingerprint = createHash("sha256")
+    .update(JSON.stringify({
+      commitSha: options.commitSha ?? null,
+      configHash: options.configHash ?? null,
+      files: index.files.map((file) => file.path).sort(),
+    }))
+    .digest("hex")
+    .slice(0, 32);
   const progress = options.onProgress ?? (() => {});
   const resumed = new Set(options.resumeStageIds ?? []);
   let stopAll = false;
@@ -285,11 +341,13 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     completedAt: string | null;
     error: string | null;
     errorClass: string | null;
+    architecture?: StageRecord["architecture"];
   }): StageRecord => ({
     id: input.id,
     type: input.type,
     status: input.status,
-    model,
+    // The model that actually ran the stage when the server reports it.
+    model: lastExecution?.model ?? model,
     files: input.files,
     findings: input.findings,
     startedAt: input.startedAt,
@@ -301,6 +359,13 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     commitSha: options.commitSha ?? null,
     profile: options.profile ?? null,
     configHash: options.configHash ?? null,
+    architecture: input.architecture ?? null,
+    provider: lastExecution?.provider ?? null,
+    usage: lastExecution?.usage ?? null,
+    requestId: lastExecution?.requestId ?? null,
+    attempts: 1,
+    contextFingerprint,
+    promptVersion: AI_PROMPT_VERSION,
   });
   const classifyError = (error: unknown): { status: "failed" | "unknown"; errorClass: string | null; message: string; stop: boolean } => {
     const message = error instanceof Error ? error.message : String(error);
@@ -333,11 +398,14 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const architectureFiles: string[] = [];
   const archStartedAt = new Date().toISOString();
   if (resumed.has("ai:architecture")) {
+    // Reuse the saved context: no new request, and later stages still get the
+    // architecture view the original run produced.
+    result.architecture = options.resumedArchitecture ?? null;
     result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
   } else {
     persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "running", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: null, error: null, errorClass: null }));
     try {
-      const text = await transport({ system: SYSTEM_PROMPT, user: architecturePrompt(index), stage: "architecture" });
+      const text = await runTransport({ system: SYSTEM_PROMPT, user: architecturePrompt(index), stage: "architecture", stageId: "ai:architecture" });
       const parsed = parseJsonObject(text);
       if (parsed) {
         result.architecture = {
@@ -346,7 +414,19 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
           sensitiveOperations: Array.isArray(parsed.sensitiveOperations) ? parsed.sensitiveOperations.map(String).slice(0, 20) : [],
         };
         result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
-        persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "completed", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+        persistStage?.(makeStageRecord({
+          id: "ai:architecture",
+          type: "architecture",
+          status: "completed",
+          files: architectureFiles,
+          findings: [],
+          startedAt: archStartedAt,
+          completedAt: new Date().toISOString(),
+          error: null,
+          errorClass: null,
+          // Durable context, so resume never has to repeat this request.
+          architecture: result.architecture,
+        }));
       } else {
         result.stages.push({ id: "ai:architecture", stage: "architecture", status: "failed", findings: 0, error: "response was not valid JSON", files: architectureFiles });
         persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "failed", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
@@ -397,7 +477,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
     persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
     try {
-      const text = await transport({ system: SYSTEM_PROMPT, user, stage });
+      const text = await runTransport({ system: SYSTEM_PROMPT, user, stage, stageId });
       recordTransmission(batch.files);
       const parsed = parseJsonObject(text);
       if (!parsed) {
@@ -433,6 +513,11 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   for (const batch of batches) {
     if (stopAll) {
       const stageId = `ai:${batch.id}`;
+      // Never downgrade an already-completed stage to pending.
+      if (resumed.has(stageId)) {
+        result.stages.push({ id: stageId, stage: "module", status: "completed", findings: 0, error: null, files: batch.files });
+        continue;
+      }
       result.stages.push({ id: stageId, stage: "module", status: "pending", findings: 0, error: null, files: batch.files });
       persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
       continue;
@@ -458,10 +543,11 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
           const startedAt = new Date().toISOString();
           persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
           try {
-            const text = await transport({
+            const text = await runTransport({
               system: SYSTEM_PROMPT,
               user: investigationPrompt(localFindings, batch, result.architecture),
               stage: "investigation",
+              stageId: "ai:investigation",
             });
             recordTransmission(batch.files);
             const parsed = parseJsonObject(text);

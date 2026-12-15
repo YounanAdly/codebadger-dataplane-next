@@ -44,6 +44,13 @@ export interface JournalEvent {
   detail?: string | null;
 }
 
+/** Structured architecture context produced by the architecture stage. */
+export interface StageArchitecture {
+  summary: string;
+  trustBoundaries: string[];
+  sensitiveOperations: string[];
+}
+
 export interface StageRecord {
   /** Unique stage id (e.g. "ai:architecture", "ai:ai-module-1"). */
   id: string;
@@ -64,6 +71,24 @@ export interface StageRecord {
   commitSha: string | null;
   profile: string | null;
   configHash: string | null;
+  /**
+   * The architecture stage's real output, saved with the record so a resumed
+   * module stage receives the original context instead of an empty summary.
+   * Only the architecture stage carries this.
+   */
+  architecture?: StageArchitecture | null;
+  /** Provider that actually ran the stage (server-side execution). */
+  provider?: string | null;
+  /** Provider-reported usage for this stage; null when not reported. */
+  usage?: { reported: boolean; promptTokens: number | null; outputTokens: number | null; totalTokens: number | null } | null;
+  /** Idempotency id used for this stage execution. */
+  requestId?: string | null;
+  /** Provider attempts spent on this stage (1 = no retry). */
+  attempts?: number;
+  /** Fingerprint of the analysed source set (commit + config + file list). */
+  contextFingerprint?: string | null;
+  /** Version of the stage instructions. */
+  promptVersion?: string | null;
 }
 
 export interface LoadedJournal {
@@ -319,7 +344,7 @@ export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFi
   }
   if (saved.ruleCatalog !== current.ruleCatalog) reasons.push("rule catalog fingerprint changed");
   if (saved.profile !== current.profile) reasons.push(`profile changed: ${saved.profile} vs ${current.profile}`);
-  if (saved.configHash !== current.configHash) reasons.push(`config changed: ${saved.configHash} vs ${current.configHash}`);
+
   for (const [tool, version] of Object.entries(current.toolVersions)) {
     if ((saved.toolVersions?.[tool] ?? null) !== version) {
       reasons.push(`tool version changed for ${tool}: ${saved.toolVersions?.[tool] ?? "none"} vs ${version ?? "none"}`);

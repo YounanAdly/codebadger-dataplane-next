@@ -32,7 +32,7 @@ type Env = Record<string, string | undefined>;
 const SUPPORTED_PROVIDERS = ["gemini", "openai", "anthropic", "azure-openai"] as const;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/;
 
-function providerConfigured(name: string, env: Env): boolean {
+export function providerConfigured(name: string, env: Env): boolean {
   switch (name) {
     case "gemini": return !!env.GEMINI_API_KEY;
     case "openai": return !!env.OPENAI_API_KEY;

@@ -225,7 +225,20 @@ function cmdPlan(runId: string | undefined, flags: Record<string, string | boole
   const persistedStages = readStages(runId, root);
   let stages: Array<{ id: string; status: string; findings: number; files: string[]; error: string | null }> = [];
   if (Object.keys(persistedStages).length > 0) {
-    stages = Object.values(persistedStages).map((s) => ({
+    const byId = new Map(Object.values(persistedStages).map((s) => [s.id, s]));
+    // Merge legacy transmission stages that are not yet persisted as records.
+    const transmissionPath = join(journal.path, "ai-transmission.json");
+    if (existsSync(transmissionPath)) {
+      try {
+        const t = JSON.parse(readFileSync(transmissionPath, "utf8"));
+        for (const s of Array.isArray(t.stages) ? t.stages : []) {
+          if (s && typeof s.id === "string" && !byId.has(s.id)) {
+            byId.set(s.id, { id: s.id, type: s.stage ?? "module", status: s.status, model: t.model ?? null, files: s.files ?? [], findings: [], startedAt: null, completedAt: null, error: s.error ?? null, errorClass: null, runId: null, targetDir: null, commitSha: null, profile: null, configHash: null } as any);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    stages = [...byId.values()].map((s: any) => ({
       id: s.id,
       status: s.status,
       findings: Array.isArray(s.findings) ? s.findings.length : 0,

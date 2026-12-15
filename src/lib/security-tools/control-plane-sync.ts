@@ -30,6 +30,11 @@ export interface SyncOptions {
   project: string;
   /** Live scan summary. When omitted, `<journal>/summary.json` is used if present. */
   summary?: ScanRunSummary | null;
+  /**
+   * Batches the server already accepted. They are not sent again, but their
+   * original index is kept so a later batch cannot overwrite their checkpoint.
+   */
+  skipBatchIds?: string[];
   onProgress?: (message: string) => void;
 }
 
@@ -41,6 +46,12 @@ export interface SyncResult {
   findingsSynced: number;
   alreadySynced: boolean;
   errors: string[];
+  /** Batch ids the server did not accept; everything else was uploaded. */
+  batchesFailed: string[];
+  /** True only when the server confirmed the finalize action. */
+  finalized: boolean;
+  /** True when the server already confirmed the exact final state. */
+  finalizeSkipped: boolean;
 }
 
 interface Credentials {
@@ -191,6 +202,7 @@ export async function syncRunToControlPlane(options: SyncOptions): Promise<SyncR
   const progress = options.onProgress ?? (() => {});
   const errors: string[] = [];
   const batchIds = Object.keys(journal.findingsByBatch);
+  const skip = new Set(options.skipBatchIds ?? []);
 
   progress(`creating run ${journal.meta.runId} on ${normalizeUrl(options.url)}`);
   const created = await post(base, options.token, {
@@ -211,10 +223,15 @@ export async function syncRunToControlPlane(options: SyncOptions): Promise<SyncR
 
   let batchesSynced = 0;
   let findingsSynced = 0;
+  let finalized = false;
+  let finalizeSkipped = false;
+  const batchesFailed: string[] = [];
   const batchCount = Math.max(1, batchIds.length);
 
   for (let index = 0; index < batchIds.length; index++) {
     const batchId = batchIds[index];
+    // Already accepted: keep its index, send nothing.
+    if (skip.has(batchId)) continue;
     const findings = journal.findingsByBatch[batchId] ?? [];
     const record = journal.batches[batchId];
     try {
@@ -233,27 +250,40 @@ export async function syncRunToControlPlane(options: SyncOptions): Promise<SyncR
       findingsSynced = Number(result.data?.findings ?? findingsSynced);
       progress(`synced batch ${batchId} (${findings.length} finding(s))`);
     } catch (error) {
+      batchesFailed.push(batchId);
       errors.push(`${batchId}: ${error instanceof Error ? error.message : String(error)}`);
       progress(`batch ${batchId} failed to sync`);
     }
   }
 
-  try {
-    await post(base, options.token, {
-      action: "finalize",
-      runId: remoteRunId,
-      status: journal.meta.status,
-      findingsCount: journal.findings.length,
-      durationMs: report.durationMs,
-      error: errors.length > 0 ? errors.join("; ").slice(0, 600) : null,
-      batchesCompleted: Object.keys(journal.batches).length,
-      batchesTotal: batchCount,
-      toolStatus: report.toolStatus,
-      skippedTools: report.skippedTools,
-      warnings: report.warnings,
-    });
-  } catch (error) {
-    errors.push(`finalize: ${error instanceof Error ? error.message : String(error)}`);
+  // Skip finalize only when the server itself reports the run is already
+  // finalized AND every batch was already accepted AND nothing failed now.
+  // Otherwise finalize is sent so the remote run is reconciled with the journal.
+  const serverAlreadyFinalized = created.data?.created === false && created.data?.finalized === true;
+  const allBatchesUploaded = skip.size === batchIds.length;
+  if (serverAlreadyFinalized && allBatchesUploaded && batchesFailed.length === 0) {
+    finalized = true;
+    finalizeSkipped = true;
+    progress("finalize already confirmed by the server; skipped");
+  } else {
+    try {
+      await post(base, options.token, {
+        action: "finalize",
+        runId: remoteRunId,
+        status: journal.meta.status,
+        findingsCount: journal.findings.length,
+        durationMs: report.durationMs,
+        error: errors.length > 0 ? errors.join("; ").slice(0, 600) : null,
+        batchesCompleted: Object.keys(journal.batches).length,
+        batchesTotal: batchCount,
+        toolStatus: report.toolStatus,
+        skippedTools: report.skippedTools,
+        warnings: report.warnings,
+      });
+      finalized = true;
+    } catch (error) {
+      errors.push(`finalize: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   const receipt: SyncReceipt = {
@@ -278,5 +308,8 @@ export async function syncRunToControlPlane(options: SyncOptions): Promise<SyncR
     findingsSynced,
     alreadySynced: created.data?.created === false,
     errors,
+    batchesFailed,
+    finalized,
+    finalizeSkipped,
   };
 }
