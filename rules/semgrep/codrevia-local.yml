@@ -31,3 +31,265 @@ rules:
       owasp: ["A03:2025"]
       confidence: MEDIUM
     pattern: $EL.innerHTML = $VALUE
+
+  # ── Phase 3 Codrevia-owned expansion (curated, internal provenance) ──────
+  - id: codrevia-jwt-verify-missing-claim-binding
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: JWT verify call does not bind both audience and issuer; tokens minted for another service can be accepted.
+    metadata:
+      cwe: ["CWE-345", "CWE-863"]
+      owasp: ["A07:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: authentication
+    patterns:
+      - pattern-either:
+          - pattern: jwt.verify($TOKEN, $KEY)
+          - pattern: jwt.verify($TOKEN, $KEY, { ... })
+          - pattern: jsonwebtoken.verify($TOKEN, $KEY)
+          - pattern: jsonwebtoken.verify($TOKEN, $KEY, { ... })
+          - pattern: jwtVerify($TOKEN, $KEY)
+          - pattern: jwtVerify($TOKEN, $KEY, { ... })
+      - pattern-not: "jwt.verify($TOKEN, $KEY, { ..., audience: $AUD, issuer: $ISS, ... })"
+      - pattern-not: "jsonwebtoken.verify($TOKEN, $KEY, { ..., audience: $AUD, issuer: $ISS, ... })"
+      - pattern-not: "jwtVerify($TOKEN, $KEY, { ..., audience: $AUD, issuer: $ISS, ... })"
+
+  - id: codrevia-tenant-query-missing-tenant-scope
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Tenant-owned record is queried by id without a tenantId scope.
+    metadata:
+      cwe: ["CWE-863", "CWE-639"]
+      owasp: ["A01:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: authorization
+    patterns:
+      - pattern: "$DB.$MODEL.findUnique({ where: { id: $ID } })"
+      - pattern-not: "$DB.$MODEL.findUnique({ where: { ..., tenantId: $TENANT, ... } })"
+
+  - id: codrevia-ssrf-request-url-fetch
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Server-side request target is taken directly from request input (SSRF).
+    metadata:
+      cwe: ["CWE-918"]
+      owasp: ["A01:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: ssrf
+    pattern-either:
+      - pattern: fetch(req.query.$PARAM)
+      - pattern: fetch(req.params.$PARAM)
+      - pattern: fetch(req.body.$PARAM)
+      - pattern: axios.get(req.query.$PARAM)
+      - pattern: axios.get(req.params.$PARAM)
+
+  - id: codrevia-command-injection-request-input
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Shell command includes request-controlled input (command injection).
+    metadata:
+      cwe: ["CWE-78"]
+      owasp: ["A03:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: injection
+    patterns:
+      - pattern-either:
+          - pattern: child_process.exec(req.query.$PARAM)
+          - pattern: child_process.exec(req.params.$PARAM)
+          - pattern: child_process.exec(req.body.$PARAM)
+          - pattern: exec(req.query.$PARAM)
+          - pattern: exec(req.body.$PARAM)
+
+  - id: codrevia-untrusted-deserialization
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Untrusted request data is deserialized with node-serialize unserialize.
+    metadata:
+      cwe: ["CWE-502"]
+      owasp: ["A08:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: deserialization
+    pattern-either:
+      - pattern: unserialize(req.body.$PARAM)
+      - pattern: unserialize(req.query.$PARAM)
+      - pattern: serialize.unserialize(req.body.$PARAM)
+
+  - id: codrevia-secret-logging
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Credential or token value is written to logs.
+    metadata:
+      cwe: ["CWE-532", "CWE-798"]
+      owasp: ["A09:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: secret-exposure
+    pattern-either:
+      - pattern: console.log(process.env.$SECRET)
+      - pattern: console.log(req.headers.authorization)
+      - pattern: logger.info(req.headers.authorization)
+
+  - id: codrevia-insecure-file-permissions
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: File is made world-writable or created with overly permissive mode.
+    metadata:
+      cwe: ["CWE-732"]
+      owasp: ["A01:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: file-handling
+    pattern-either:
+      - pattern: fs.chmod($PATH, 0o777)
+      - pattern: fs.chmodSync($PATH, 0o777)
+      - pattern: "fs.writeFile($PATH, $DATA, { mode: 0o777 })"
+
+  - id: codrevia-path-traversal-request-file
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: File path is read or sent directly from request input without containment.
+    metadata:
+      cwe: ["CWE-22"]
+      owasp: ["A01:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: path-traversal
+    pattern-either:
+      - pattern: fs.readFile(req.params.$PARAM, ...)
+      - pattern: fs.readFile(req.query.$PARAM, ...)
+      - pattern: fs.createReadStream(req.params.$PARAM, ...)
+      - pattern: res.sendFile(req.query.$PARAM)
+
+  - id: codrevia-unsafe-tls-config
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate verification is disabled (rejectUnauthorized false).
+    metadata:
+      cwe: ["CWE-295"]
+      owasp: ["A04:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: unsafe-config
+    pattern: "rejectUnauthorized: false"
+
+  - id: codrevia-client-controlled-role
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Authorization role or admin flag is assigned directly from client input.
+    metadata:
+      cwe: ["CWE-269", "CWE-915"]
+      owasp: ["A01:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: business-logic
+    pattern-either:
+      - pattern: $USER.role = req.body.$ROLE
+      - pattern: $USER.isAdmin = req.body.$ADMIN
+      - pattern: "role: req.body.role"
+
+  # ── Project-first .NET/C# Wave 1 rules (Codrevia-owned) ─────────────────
+  - id: codrevia-csharp-jwt-validation-disabled
+    languages: [csharp]
+    severity: ERROR
+    message: ASP.NET JWT TokenValidationParameters disables a required validation flag.
+    metadata:
+      cwe: ["CWE-347", "CWE-287"]
+      owasp: ["A07:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: authentication
+    pattern-regex: '(?i)\b(?:ValidateIssuerSigningKey|ValidateIssuer|ValidateAudience|ValidateLifetime|RequireSignedTokens|ValidateTokenReplay)\s*=\s*false\b'
+
+  - id: codrevia-csharp-jwt-read-token
+    languages: [csharp]
+    severity: ERROR
+    message: JWT is parsed with ReadJwtToken without signature validation; use ValidateToken.
+    metadata:
+      cwe: ["CWE-347", "CWE-287"]
+      owasp: ["A07:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: authentication
+    pattern-regex: '\b(?:ReadJwtToken|ReadJsonWebToken)\s*\('
+
+  - id: codrevia-csharp-sql-raw-interpolation
+    languages: [csharp]
+    severity: ERROR
+    message: Raw SQL API receives interpolated or concatenated input.
+    metadata:
+      cwe: ["CWE-89"]
+      owasp: ["A05:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: injection
+    pattern-regex: '(?i)\b(?:FromSqlRaw|ExecuteSqlRaw|ExecuteSqlRawAsync|SqlCommand)\s*\(\s*(?:\$@?"[^"]*\{|"[^"]*\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^"]*"\s*\+)'
+
+  - id: codrevia-csharp-httpclient-request-url
+    languages: [csharp]
+    severity: ERROR
+    message: HttpClient request target includes request-controlled input (SSRF).
+    metadata:
+      cwe: ["CWE-918"]
+      owasp: ["A01:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: ssrf
+    pattern-regex: '(?i)\.(?:Get|Post|Put|Delete|Patch|Send)(?:String|Stream|ByteArray|FromJson)?Async\s*\([^;\n]*(?:Request\.(?:Query|Form|Body|RouteValues)|HttpContext\.Request\.(?:Query|Form|Body|RouteValues|Headers))'
+
+  - id: codrevia-csharp-command-injection-process-start
+    languages: [csharp]
+    severity: ERROR
+    message: Process.Start uses shell interpolation or request-controlled executable input.
+    metadata:
+      cwe: ["CWE-78"]
+      owasp: ["A05:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: injection
+    pattern-regex: '(?i)Process\.Start\s*\([^;\n]*(?:(?:cmd(?:\.exe)?|\/bin\/(?:ba)?sh)[^;\n]*(?:\$"|\+)|(?:Request\.(?:Query|Form|Body|RouteValues)|HttpContext\.Request\.(?:Query|Form|Body|RouteValues)))'
+
+  - id: codrevia-csharp-path-traversal-request-file
+    languages: [csharp]
+    severity: ERROR
+    message: File API receives request-controlled path input without a containment guard.
+    metadata:
+      cwe: ["CWE-22"]
+      owasp: ["A01:2025"]
+      confidence: HIGH
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: path-traversal
+    pattern-regex: '(?i)\b(?:File\.(?:ReadAllText|ReadAllBytes|ReadAllLines|WriteAllText|WriteAllBytes|Delete|OpenRead|OpenWrite)|new\s+FileStream|PhysicalFile|Path\.Combine)\s*\([^;\n]*(?:Request\.(?:Query|Form|Body|RouteValues)|HttpContext\.Request\.(?:Query|Form|Body|RouteValues|Headers))'
+
+  - id: codrevia-csharp-client-supplied-tenant-id
+    languages: [csharp]
+    severity: WARNING
+    message: Tenant/customer/requester identifier comes from request input instead of validated claims.
+    metadata:
+      cwe: ["CWE-639", "CWE-290"]
+      owasp: ["A01:2025"]
+      confidence: MEDIUM
+      provenance: codrevia-owned
+      license: Codrevia proprietary/internal
+      category: authorization
+    pattern-regex: '(?im)^(?!.*(?:(?:Validate|Check|Ensure|Verify|Require|Authorize)[A-Za-z]*(?:Tenant|Customer|Organization|Membership)|(?:tenant|customer|organization|membership)Access|IsMemberOf)).*(?:\[From(?:Query|Body|Form|Route)\]\s*(?:[A-Za-z0-9_<>?\[\].]+\s+)?(?:requesterId|customerId|organizationId|orgId|tenantId)\b|(?:Request|HttpContext\.Request)\.(?:Query|Form|Body|RouteValues)\s*(?:\[\s*"(?:requesterId|customerId|organizationId|orgId|tenantId)"\s*\]|\.(?:requesterId|customerId|organizationId|orgId|tenantId)\b)|(?:Request|HttpContext\.Request)\.Headers\s*\[\s*"(?:X-)?(?:Requester-Id|Customer-Id|Organization-Id|Org-Id|Tenant-Id)"\s*\])'

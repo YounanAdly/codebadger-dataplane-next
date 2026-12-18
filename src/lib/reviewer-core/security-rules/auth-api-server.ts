@@ -29,6 +29,134 @@ const SERVER_AUTH_PATH = /(?:^|\/)(?:api|server|backend|routes?|controllers?|mid
 
 export const AUTH_RULES = defineSecurityRules([
   {
+    id: "sec-auth-dotnet-jwt-validation-disabled",
+    name: "ASP.NET Core JWT Validation Flags Disabled (`TokenValidationParameters`)",
+    domain: "auth",
+    cwe: ["CWE-347", "CWE-287"],
+    owasp: ["A07:2025", "API2:2023", "ASVS-5.0-V9.1"],
+    capec: ["CAPEC-115"],
+    severity: "critical",
+    confidence: "high",
+    exploitability: "trivial",
+    exposure: "public",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-347 · OWASP A07:2025 · ASP.NET Core JWT Bearer validation",
+    description: "A `TokenValidationParameters` setting disables signature, issuer, audience, or lifetime validation (`ValidateIssuerSigningKey = false`, `ValidateLifetime = false`, `RequireSignedTokens = false`). Attackers can forge or replay tokens.",
+    remediation: "Keep `ValidateIssuerSigningKey`, `ValidateIssuer`, `ValidateAudience`, and `ValidateLifetime` enabled, set `RequireSignedTokens = true`, and configure explicit `ValidIssuer` / `ValidAudience` values and an approved signing algorithm allow-list.",
+    falsePositiveNotes: "Triggers only on explicit boolean `false` assignments to JWT validation flags; does not flag validation helper classes that do not disable a flag.",
+    match: ({ content }) => {
+      const m = content.match(
+        /\b(?:ValidateIssuerSigningKey|ValidateIssuer|ValidateAudience|ValidateLifetime|RequireSignedTokens|ValidateTokenReplay)\s*=\s*false\b/i
+      );
+      return m ? { hit: m[0] } : null;
+    },
+  },
+  {
+    id: "sec-auth-dotnet-readjwttoken-unvalidated",
+    name: "JWT Parsed with `ReadJwtToken` / `ReadJsonWebToken` Without Signature Validation (.NET)",
+    domain: "auth",
+    cwe: ["CWE-347", "CWE-287"],
+    owasp: ["A07:2025", "API2:2023", "ASVS-5.0-V9.1"],
+    capec: ["CAPEC-115"],
+    severity: "critical",
+    confidence: "high",
+    exploitability: "trivial",
+    exposure: "public",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-347 · OWASP A07:2025 · Microsoft.IdentityModel token validation guidance",
+    description: "`JwtSecurityTokenHandler.ReadJwtToken()` / `JsonWebTokenHandler.ReadJsonWebToken()` parses JWT claims without validating the signature. Using claims or `ClaimsPrincipal` from these calls as an authorization identity allows forged tokens.",
+    remediation: "Validate incoming tokens with `ValidateToken(token, TokenValidationParameters, out validatedToken)` (or ASP.NET Core `[Authorize]` with JwtBearer authentication) and derive identity only from the validated principal.",
+    falsePositiveNotes: "Flags explicit `ReadJwtToken` / `ReadJsonWebToken` calls; safe code that only inspects the header for diagnostics should be reviewed and kept off the authorization path.",
+    match: ({ content }) => {
+      const m = content.match(/\b(?:ReadJwtToken|ReadJsonWebToken)\s*\(/);
+      return m ? { hit: m[0] } : null;
+    },
+  },
+  {
+    id: "sec-auth-dotnet-jwt-https-metadata-disabled",
+    name: "ASP.NET Core JWT Bearer HTTPS Metadata Requirement Disabled",
+    domain: "auth",
+    cwe: ["CWE-319", "CWE-287"],
+    owasp: ["A07:2025", "API2:2023", "ASVS-5.0-V9.1"],
+    capec: ["CAPEC-217"],
+    severity: "medium",
+    confidence: "high",
+    exploitability: "moderate",
+    exposure: "public",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-319 · OWASP A02:2025/A07:2025 · ASP.NET Core JwtBearerOptions.RequireHttpsMetadata",
+    description: "Setting `JwtBearerOptions.RequireHttpsMetadata = false` permits bearer tokens and OIDC metadata retrieval over plaintext HTTP, enabling token interception or metadata tampering on the network.",
+    remediation: "Keep `RequireHttpsMetadata = true` (the default) and use HTTPS for authority/metadata endpoints. If local HTTP testing is required, restrict it to a development configuration that is excluded from production.",
+    falsePositiveNotes: "Triggers only on an explicit `RequireHttpsMetadata = false` assignment. Review whether the code path is development-only before suppressing; production JWT bearer configuration should keep the requirement enabled.",
+    match: ({ content }) => {
+      const m = content.match(/\bRequireHttpsMetadata\s*=\s*false\b/i);
+      return m ? { hit: m[0] } : null;
+    },
+  },
+  {
+    id: "sec-config-dotnet-debug-errors-exposed",
+    name: "ASP.NET Debug Compilation or Detailed Errors Enabled in Configuration",
+    domain: "api-security",
+    cwe: ["CWE-489", "CWE-209"],
+    owasp: ["A05:2025", "ASVS-5.0-V14.3.1"],
+    capec: ["CAPEC-121"],
+    severity: "medium",
+    confidence: "high",
+    exploitability: "moderate",
+    exposure: "public",
+    languages: ["csharp", "dotnet", "xml"],
+    filePattern: /\.(?:config|cs)$/i,
+    skipTests: true,
+    ruleRef: "CWE-489 · CWE-209 · OWASP A05:2025 · ASP.NET configuration guidance",
+    description: "`<compilation debug=\"true\">` or `<customErrors mode=\"Off\">` in ASP.NET configuration exposes stack traces, source paths, and detailed runtime errors to remote users.",
+    remediation: "Set `debug=\"false\"` and `customErrors mode=\"RemoteOnly\"` (or `On`) in deployed Web.config files. Use ASP.NET Core production error handling that returns generic responses and logs details server-side only.",
+    falsePositiveNotes: "Flags explicit debug=true compilation or customErrors mode=Off in .config/.cs files; the XML comment edge is ignored. Verify the file is not a non-deployed sample before suppressing.",
+    match: ({ content }) => {
+      const debug = content.match(/<compilation\b[^>]*\bdebug\s*=\s*["']true["']/i);
+      if (debug) return { hit: debug[0].slice(0, 120) };
+      const errors = content.match(/<customErrors\b[^>]*\bmode\s*=\s*["']Off["']/i);
+      return errors ? { hit: errors[0].slice(0, 120) } : null;
+    },
+  },
+  {
+    id: "sec-fileupload-dotnet-client-filename",
+    name: "ASP.NET Uploaded File Name Used Directly in Server File Path",
+    domain: "ssrf-filesystem",
+    cwe: ["CWE-22", "CWE-434"],
+    owasp: ["A01:2025", "API1:2023", "ASVS-5.0-V5.3"],
+    capec: ["CAPEC-126", "CAPEC-650"],
+    severity: "high",
+    confidence: "high",
+    exploitability: "moderate",
+    exposure: "public",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-22 · CWE-434 · OWASP A01:2025 · ASP.NET Core file upload guidance",
+    description: "Using the client-controlled `IFormFile.FileName` (directly or through a variable) in `Path.Combine`/`File.Create`/file-write sinks allows `../` path traversal, overwriting arbitrary files, and writing dangerous file types outside the upload directory.",
+    remediation: "Generate a server-side random file name (for example `Guid.NewGuid().ToString(\"N\")` or `Path.GetRandomFileName()`), validate the extension against an allow-list, store files outside the web root, and verify the resolved path remains inside the upload directory.",
+    falsePositiveNotes: "Flags a file-path sink line that uses `.FileName` or a variable assigned from `.FileName`. Does not flag safe server-generated names or code that only records the original name as metadata without using it in a path.",
+    detectionMethod: "deterministic-multiline",
+    match: ({ content, nearbyLines }) => {
+      const sink = /\b(?:Path\.Combine|Path\.GetFullPath|File\.(?:Create|OpenWrite|WriteAllBytes|WriteAllText|Copy|Move|Delete)|new\s+FileStream|new\s+StreamWriter|new\s+FileInfo)\s*\(/i;
+      if (!sink.test(content)) return null;
+      const direct = content.match(/\.FileName\b/i);
+      if (direct) return { hit: content.trim().slice(0, 140) };
+      const allText = nearbyLines.map((line) => line.content).join("\n");
+      const assignment = allText.match(/\b(?:string|var)\s+(\w+)\s*=\s*[^;\n]*\.FileName\b/i);
+      if (assignment && new RegExp(`\\b${assignment[1]}\\b`).test(content)) {
+        return { hit: `${content.trim().slice(0, 110)} (from ${assignment[1]} = .FileName)` };
+      }
+      return null;
+    },
+  },
+  {
     id: "sec-jwt-verify-bypass",
     name: "JWT Signature Verification Bypassed or `alg: none` Permitted",
     domain: "auth",
@@ -392,6 +520,38 @@ export const AUTHZ_RULES = defineSecurityRules([
         }
       }
       return null;
+    },
+  },
+  {
+    id: "sec-authz-dotnet-client-supplied-tenant-id",
+    name: "Tenant / Customer / Requester Identifier Taken from Request Input (.NET)",
+    domain: "authz",
+    cwe: ["CWE-639", "CWE-290", "CWE-863"],
+    owasp: ["A01:2025", "API1:2023", "API5:2023"],
+    capec: ["CAPEC-1"],
+    severity: "high",
+    confidence: "medium",
+    exploitability: "trivial",
+    exposure: "authenticated",
+    detectionMethod: "deterministic-multiline",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-639 · OWASP API1:2023 · OWASP A01:2025",
+    description: "A tenant-scoping identifier (`requesterId`, `customerId`, `organizationId`, `orgId`, `tenantId`) is bound from query, body, route, or header input instead of the validated principal. Attackers can read or mutate another tenant's records (BOLA / cross-tenant IDOR).",
+    remediation: "Derive `RequesterId`, `CustomerId`, and `OrganizationId` exclusively from validated `User` claims or a trusted server-side tenant resolver, and verify the resource belongs to that tenant before every query or mutation.",
+    falsePositiveNotes: "Flags direct request collection/header access and `[FromQuery]`/`[FromBody]` binding of tenant-identifying names unless an explicit local tenant/customer/membership authorization guard appears in the surrounding hunk. A controller may still accept a target resource id, which must be checked against the principal's tenant.",
+    falseNegativeLimitations: "Only recognizes direct request-binding expressions and local authorization/membership helper names near the changed line. It cannot prove tenant isolation across repositories, middleware, filters, or cross-file service calls; absence of a local guard is a review prompt, not proof of a vulnerability.",
+    match: (ctx) => {
+      const m = ctx.content.match(
+        /(?:\[From(?:Query|Body|Form|Route)\]\s*(?:[A-Za-z0-9_<>?\[\].]+\s+)?(?:requesterId|customerId|organizationId|orgId|tenantId)\b|(?:Request|HttpContext\.Request)\.(?:Query|Form|Body|RouteValues)\s*(?:\[\s*"(?:requesterId|customerId|organizationId|orgId|tenantId)"\s*\]|\.(?:requesterId|customerId|organizationId|orgId|tenantId)\b)|(?:Request|HttpContext\.Request)\.Headers\s*\[\s*"(?:X-)?(?:Requester-Id|Customer-Id|Organization-Id|Org-Id|Tenant-Id)"\s*\])/i
+      );
+      if (!m) return null;
+      const nearby = windowText(ctx, 4, 4);
+      if (/(?:^|[^A-Za-z0-9_])(?:_?(?:Validate|Check|Ensure|Verify|Require|Authorize|IsMemberOf|Has)[A-Za-z0-9_]*(?:Tenant|Customer|Organization|Membership)[A-Za-z0-9_]*|_?(?:tenant|customer|organization|membership)Membership\.Validate[A-Za-z0-9_]*)/i.test(nearby)) {
+        return null;
+      }
+      return { hit: m[0].slice(0, 120) };
     },
   },
   {
@@ -833,6 +993,33 @@ export const API_SECURITY_RULES = defineSecurityRules([
 
 export const SSRF_FILESYSTEM_RULES = defineSecurityRules([
   {
+    id: "sec-ssrf-dotnet-httpclient",
+    name: "ASP.NET Core SSRF via Request-Controlled `HttpClient` URL",
+    domain: "ssrf-filesystem",
+    cwe: ["CWE-918"],
+    owasp: ["A01:2025", "API7:2023", "ASVS-5.0-V1.3"],
+    capec: ["CAPEC-664"],
+    severity: "high",
+    confidence: "high",
+    exploitability: "moderate",
+    exposure: "public",
+    detectionMethod: "deterministic-multiline",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-918 · CAPEC-664 · OWASP API7:2023 · ASP.NET Core HttpClient security",
+    description: "An `HttpClient` request target (`GetStringAsync`, `GetAsync`, `PostAsync`, `SendAsync`) includes request input directly, allowing SSRF against internal services or the cloud metadata endpoint.",
+    remediation: "Accept only an identifier or an allow-listed host, construct the absolute URL server-side, restrict the scheme to HTTPS, resolve DNS and reject private/loopback/link-local addresses, and disable unvalidated redirects.",
+    falsePositiveNotes: "Skips lines when an allow-list/validation helper (`validateOutboundUrl`, `isSafeUrl`, `IsAllowedUri`, etc.) appears in the surrounding hunk.",
+    match: (ctx) => {
+      if (hasSsrfGuard(ctx) || /\b(?:IsAllowed(?:Uri|Url|Host)|Validate(?:Uri|Url)|Allowed(?:Hosts|Domains|Uris))\b/i.test(windowText(ctx, 6, 2))) return null;
+      const m = ctx.content.match(
+        /\.(?:Get|Post|Put|Delete|Patch|Send)(?:String|Stream|ByteArray|FromJson)?Async\s*\([^;\n]*(?:Request\.(?:Query|Form|Body|RouteValues)|HttpContext\.Request\.(?:Query|Form|Body|RouteValues|Headers))/i
+      );
+      return m ? { hit: m[0].slice(0, 120) } : null;
+    },
+  },
+  {
     id: "sec-ssrf-outbound-request",
     name: "Potential Server-Side Request Forgery (SSRF) via User-Controlled URL",
     domain: "ssrf-filesystem",
@@ -907,6 +1094,33 @@ export const SSRF_FILESYSTEM_RULES = defineSecurityRules([
         /(?:\bpage\.(?:goto|setContent)\s*\(\s*(?:req\.(?:body|query|params)\.\w+|request\.(?:args|json|form)\[)|\bwkhtmltopdf\s*\(\s*(?:req\.(?:body|query|params)\.\w+|request\.(?:args|json|form)\[)|pdfkit\.from_url\s*\(\s*request\.)/
       );
       return m ? { hit: m[0] } : null;
+    },
+  },
+  {
+    id: "sec-path-traversal-dotnet-request-file",
+    name: "ASP.NET Core Path Traversal via Request-Controlled File Path",
+    domain: "ssrf-filesystem",
+    cwe: ["CWE-22"],
+    owasp: ["A01:2025", "ASVS-5.0-V5.3"],
+    capec: ["CAPEC-126"],
+    severity: "high",
+    confidence: "high",
+    exploitability: "trivial",
+    exposure: "public",
+    detectionMethod: "deterministic-multiline",
+    languages: ["csharp", "dotnet"],
+    filePattern: DOTNET_FILES,
+    skipTests: true,
+    ruleRef: "CWE-22 · CAPEC-126 · OWASP ASVS 5.0 V5.3 · ASP.NET Core file handling",
+    description: "A filesystem API (`File.ReadAllText`, `FileStream`, `PhysicalFile`, `Path.Combine`) receives request input directly without canonicalization and base-directory containment checks, enabling `../../` traversal.",
+    remediation: "Accept only a generated file identifier or allow-listed filename, resolve `Path.GetFullPath(candidate)` and `Path.GetFullPath(root)`, verify the candidate starts with the root plus `Path.DirectorySeparatorChar`, and reject invalid filename characters.",
+    falsePositiveNotes: "Skips lines when a containment guard (`GetFullPath`, `startsWith`, `basename`) appears in the surrounding hunk.",
+    match: (ctx) => {
+      if (hasPathContainmentGuard(ctx)) return null;
+      const m = ctx.content.match(
+        /\b(?:File\.(?:ReadAllText|ReadAllBytes|ReadAllLines|WriteAllText|WriteAllBytes|Delete|OpenRead|OpenWrite)|new\s+FileStream|PhysicalFile|FileStreamResult|Path\.Combine)\s*\([^;\n]*(?:Request\.(?:Query|Form|Body|RouteValues)|HttpContext\.Request\.(?:Query|Form|Body|RouteValues|Headers))/i
+      );
+      return m ? { hit: m[0].slice(0, 120) } : null;
     },
   },
   {

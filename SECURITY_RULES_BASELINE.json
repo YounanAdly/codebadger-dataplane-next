@@ -1,25 +1,25 @@
 {
   "schema": "codrevia.rule-baseline.v2",
-  "generatedAt": "2026-12-14T10:09:51.215Z",
+  "generatedAt": "2026-12-18T21:36:22.395Z",
   "repository": "codebadger-dataplane-next",
-  "commit": "unknown",
+  "commit": "f9b77f2f5bb3ffa0000e1a5970c514de3f178129",
   "counts": {
-    "modularRules": 177,
+    "modularRules": 185,
     "legacyRules": 13,
     "legacySecurityRules": 2,
     "manifestRules": 10,
-    "totalDeterministicChecks": 200,
+    "totalDeterministicChecks": 208,
     "instructionFiles": 144
   },
   "modular": {
     "files": {
       "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts": {
-        "sha256": "6698eac08bff072593497bb3c781ae648ae2e5bafd6c2a3d3f9992877a3ee627",
-        "bytes": 83711
+        "sha256": "041a05bb16fa82093ddd0e4504c10bc007db9d5cd6be16d67c0973d16a362dca",
+        "bytes": 84497
       },
       "src/lib/reviewer-core/security-rules/auth-api-server.ts": {
-        "sha256": "087e8d26f6622ec7e5e94b283657127ba58c284c55028433155efd2cec782d81",
-        "bytes": 85335
+        "sha256": "b11afbec6d20144562543e6bee7a99022d44f71699edc380be87144d0f915ca6",
+        "bytes": 99528
       },
       "src/lib/reviewer-core/security-rules/crypto-infra-mobile-ai-mem.ts": {
         "sha256": "29645f18e071cb5734935bfad49d42dc599838c5815a011ddc1ae7217b67ec29",
@@ -276,6 +276,26 @@
         "file": "src/lib/reviewer-core/security-rules/secrets-injection-xss.ts"
       },
       {
+        "id": "sec-auth-dotnet-jwt-validation-disabled",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-dotnet-readjwttoken-unvalidated",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-auth-dotnet-jwt-https-metadata-disabled",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-config-dotnet-debug-errors-exposed",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-fileupload-dotnet-client-filename",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
         "id": "sec-jwt-verify-bypass",
         "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
       },
@@ -329,6 +349,10 @@
       },
       {
         "id": "sec-authz-permit-all-sensitive",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-authz-dotnet-client-supplied-tenant-id",
         "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
       },
       {
@@ -396,6 +420,10 @@
         "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
       },
       {
+        "id": "sec-ssrf-dotnet-httpclient",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
         "id": "sec-ssrf-outbound-request",
         "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
       },
@@ -405,6 +433,10 @@
       },
       {
         "id": "sec-ssrf-headless-browser-url",
+        "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
+      },
+      {
+        "id": "sec-path-traversal-dotnet-request-file",
         "file": "src/lib/reviewer-core/security-rules/auth-api-server.ts"
       },
       {

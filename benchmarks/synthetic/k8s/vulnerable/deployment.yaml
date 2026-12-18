@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: synthetic-vulnerable
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: synthetic
+  template:
+    metadata:
+      labels:
+        app: synthetic
+    spec:
+      hostNetwork: true
+      containers:
+        - name: app
+          image: node:latest
+          securityContext:
+            privileged: true
+            runAsUser: 0

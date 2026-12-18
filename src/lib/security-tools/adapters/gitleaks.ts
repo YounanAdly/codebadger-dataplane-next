@@ -24,11 +24,16 @@ export interface GitleaksOptions {
   signal?: AbortSignal;
 }
 
+function usesModernCli(version: string | null): boolean {
+  const match = version?.match(/^(\d+)\.(\d+)/);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 8 || (major === 8 && minor >= 19);
+}
+
 export async function runGitleaks(options: GitleaksOptions): Promise<ScannerResult> {
-  const args = [
-    "detect",
-    "--source",
-    options.targetDir,
+  const common = [
     "--report-format",
     "json",
     "--report-path",
@@ -39,9 +44,19 @@ export async function runGitleaks(options: GitleaksOptions): Promise<ScannerResu
     "--log-level",
     "error",
   ];
-  if (!options.history) args.push("--no-git");
-
-  const result = await runProcess({
+  const modern = usesModernCli(options.version);
+  // Gitleaks 8.19+ replaced `detect` with explicit `dir` and `git` commands.
+  const modernArgs = options.history
+    ? ["git", options.targetDir, ...common]
+    : ["dir", options.targetDir, ...common];
+  const legacyArgs = [
+    "detect",
+    "--source",
+    options.targetDir,
+    ...common,
+    ...(options.history ? [] : ["--no-git"]),
+  ];
+  const run = (args: string[]) => runProcess({
     command: options.binary,
     args,
     // Gitleaks writes beside its report; never inside the scanned repository.
@@ -49,6 +64,11 @@ export async function runGitleaks(options: GitleaksOptions): Promise<ScannerResu
     timeoutMs: options.timeoutMs ?? 10 * 60 * 1000,
     signal: options.signal,
   });
+  let result = await run(modern ? modernArgs : legacyArgs);
+  // Support binaries whose version probe did not match the command layout.
+  if ((result.status !== "ok" || result.exitCode !== 0) && /unknown (?:command|flag)|Usage:/i.test(`${result.stderr}\n${result.stdout}`)) {
+    result = await run(modern ? legacyArgs : modernArgs);
+  }
 
   if (result.status === "timeout") {
     return {

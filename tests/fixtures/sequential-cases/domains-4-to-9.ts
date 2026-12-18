@@ -21,6 +21,37 @@ export const DOMAINS_4_TO_9_SPECS: RuleSequentialTestSpec[] = [
     ],
   },
   {
+    ruleId: "sec-auth-dotnet-jwt-validation-disabled",
+    domain: "auth",
+    kind: "code",
+    vulnerability: ".NET JWT TokenValidationParameters validation flag disabled",
+    positives: [
+      { label: "ValidateIssuerSigningKey = false", file: "Services/JwtSetup.cs", content: `options.TokenValidationParameters = new TokenValidationParameters { ValidateIssuerSigningKey = false };`, expectedLine: 1 },
+      { label: "RequireSignedTokens = false", file: "Services/JwtSetup.cs", content: `params.RequireSignedTokens = false;`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "All validation flags enabled", file: "Services/JwtSetup.cs", content: `var p = new TokenValidationParameters { ValidateIssuerSigningKey = true, ValidateLifetime = true, RequireSignedTokens = true };` },
+    ],
+    edges: [
+      { label: "ValidateLifetime=false on separate line caught", file: "Services/JwtSetup.cs", content: `var p = new TokenValidationParameters();\np.ValidateLifetime = false;`, expectHit: true },
+    ],
+  },
+  {
+    ruleId: "sec-auth-dotnet-readjwttoken-unvalidated",
+    domain: "auth",
+    kind: "code",
+    vulnerability: ".NET ReadJwtToken / ReadJsonWebToken without signature validation",
+    positives: [
+      { label: "JwtSecurityTokenHandler.ReadJwtToken on request token", file: "Controllers/AuthController.cs", content: `var jwt = handler.ReadJwtToken(Request.Headers["Authorization"]);`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "ValidateToken with TokenValidationParameters", file: "Controllers/AuthController.cs", content: `var principal = handler.ValidateToken(token, validationParameters, out var validatedToken);` },
+    ],
+    edges: [
+      { label: "JsonWebTokenHandler.ReadJsonWebToken caught", file: "Services/TokenParser.cs", content: `var token = jsonHandler.ReadJsonWebToken(rawToken);`, expectHit: true },
+    ],
+  },
+  {
     ruleId: "sec-auth-jwt-missing-algorithms",
     domain: "auth",
     kind: "code",
@@ -216,6 +247,24 @@ export const DOMAINS_4_TO_9_SPECS: RuleSequentialTestSpec[] = [
 
   // ── DOMAIN 5: AUTHORIZATION & TENANT ISOLATION (7 rules) ─────────────────
   {
+    ruleId: "sec-auth-dotnet-jwt-https-metadata-disabled",
+    domain: "auth",
+    kind: "code",
+    vulnerability: "ASP.NET Core JWT bearer RequireHttpsMetadata disabled",
+    positives: [
+      { label: "RequireHttpsMetadata = false", file: "src/Auth.cs", content: `options.RequireHttpsMetadata = false;`, expectedLine: 1 },
+      { label: "Spaced assignment false", file: "src/Program.cs", content: `services.AddAuthentication().AddJwtBearer(o => { o.RequireHttpsMetadata=false; });`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "RequireHttpsMetadata = true", file: "src/Auth.cs", content: `options.RequireHttpsMetadata = true;` },
+      { label: "Comment mention only", file: "src/Auth.cs", content: `// options.RequireHttpsMetadata = false;` },
+    ],
+    edges: [
+      { label: "Commented assignment ignored", file: "src/Auth.cs", content: `// options.RequireHttpsMetadata = false;`, expectHit: false },
+      { label: "True value flag not raised", file: "src/Program.cs", content: `o.RequireHttpsMetadata = true;`, expectHit: false },
+    ],
+  },
+  {
     ruleId: "sec-authz-permit-all-sensitive",
     domain: "authz",
     kind: "code",
@@ -228,6 +277,23 @@ export const DOMAINS_4_TO_9_SPECS: RuleSequentialTestSpec[] = [
     ],
     edges: [
       { label: ".NET [AllowAnonymous] on DeleteUser caught", file: "src/AdminController.cs", content: `[AllowAnonymous]\npublic IActionResult DeleteUser(int id) => Ok();`, expectHit: true },
+    ],
+  },
+  {
+    ruleId: "sec-authz-dotnet-client-supplied-tenant-id",
+    domain: "authz",
+    kind: "code",
+    vulnerability: ".NET tenant/customer/requester identifier taken from request input",
+    positives: [
+      { label: "RequesterId bound from Request.Query", file: "Controllers/OrdersController.cs", content: `var requesterId = Request.Query["requesterId"];`, expectedLine: 1 },
+      { label: "[FromQuery] customerId action parameter", file: "Controllers/OrdersController.cs", content: `public IActionResult List([FromQuery] int customerId) => Ok();`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "Customer id derived from validated User claims", file: "Controllers/OrdersController.cs", content: `var customerId = int.Parse(User.FindFirstValue("customerId"));` },
+      { label: "Request tenant id validated by explicit membership helper nearby", file: "Controllers/OrdersController.cs", content: `var customerId = int.Parse(Request.Query["customerId"]);\nif (!await _tenantMembership.ValidateMembershipAsync(User, customerId)) return Forbid();` },
+    ],
+    edges: [
+      { label: "X-Tenant-Id header read directly caught", file: "Controllers/OrdersController.cs", content: `var tenantId = HttpContext.Request.Headers["X-Tenant-Id"].ToString();`, expectHit: true },
     ],
   },
   {
@@ -477,6 +543,41 @@ export const DOMAINS_4_TO_9_SPECS: RuleSequentialTestSpec[] = [
 
   // ── DOMAIN 7: SSRF & FILESYSTEM SECURITY (10 rules) ──────────────────────
   {
+    ruleId: "sec-config-dotnet-debug-errors-exposed",
+    domain: "api-security",
+    kind: "code",
+    vulnerability: "ASP.NET Web.config debug compilation or customErrors Off",
+    positives: [
+      { label: "compilation debug=true", file: "Web.config", content: `<configuration><system.web><compilation debug="true" targetFramework="4.8" /></system.web></configuration>`, expectedLine: 1 },
+      { label: "customErrors mode=Off", file: "Web.config", content: `<customErrors mode="Off" />`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "compilation debug=false", file: "Web.config", content: `<compilation debug="false" targetFramework="4.8" />` },
+      { label: "customErrors RemoteOnly", file: "Web.config", content: `<customErrors mode="RemoteOnly" />` },
+    ],
+    edges: [
+      { label: "Commented customErrors Off ignored", file: "Web.config", content: `<!-- <customErrors mode="Off" /> -->`, expectHit: false },
+      { label: "Debug false with debug symbol suffix ignored", file: "Web.config", content: `<compilation debug="false" />`, expectHit: false },
+    ],
+  },
+  {
+    ruleId: "sec-ssrf-dotnet-httpclient",
+    domain: "ssrf-filesystem",
+    kind: "code",
+    vulnerability: "ASP.NET Core SSRF via HttpClient URL from request input",
+    positives: [
+      { label: "GetStringAsync(Request.Query['url'])", file: "Controllers/PreviewController.cs", content: `var body = await _client.GetStringAsync(Request.Query["url"]);`, expectedLine: 1 },
+      { label: "GetAsync with interpolated Request input", file: "Controllers/PreviewController.cs", content: `var resp = await _client.GetAsync($"{baseUrl}{Request.Query["path"]}");`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "HttpClient receives validated absolute allow-listed URI", file: "Controllers/PreviewController.cs", content: `var body = await _client.GetStringAsync(approvedUri);` },
+      { label: "Guarded by IsAllowedUri helper (FP regression)", file: "Controllers/PreviewController.cs", content: `if (!IsAllowedUri(Request.Query["url"])) return BadRequest();\nvar body = await _client.GetStringAsync(Request.Query["url"]);` },
+    ],
+    edges: [
+      { label: "PostAsync with request header URL caught", file: "Controllers/PreviewController.cs", content: `await _client.PostAsync(HttpContext.Request.Headers["X-Target-Url"], content);`, expectHit: true },
+    ],
+  },
+  {
     ruleId: "sec-ssrf-outbound-request",
     domain: "ssrf-filesystem",
     kind: "code",
@@ -523,6 +624,23 @@ export const DOMAINS_4_TO_9_SPECS: RuleSequentialTestSpec[] = [
     ],
     edges: [
       { label: "Guarded by isSafeUrl skipped", file: "src/pdf.ts", content: `if (!isSafeUrl(req.query.url)) throw new Error("blocked");\nawait page.goto(req.query.url);`, expectHit: false },
+    ],
+  },
+  {
+    ruleId: "sec-path-traversal-dotnet-request-file",
+    domain: "ssrf-filesystem",
+    kind: "code",
+    vulnerability: "ASP.NET Core path traversal via request-controlled file path",
+    positives: [
+      { label: "Path.Combine with Request.Query['file']", file: "Controllers/FilesController.cs", content: `var content = File.ReadAllText(Path.Combine(root, Request.Query["file"]));`, expectedLine: 1 },
+      { label: "PhysicalFile with request input", file: "Controllers/FilesController.cs", content: `return PhysicalFile(Request.Query["path"], "application/octet-stream");`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "Server-generated safe file path", file: "Controllers/FilesController.cs", content: `var content = File.ReadAllText(Path.Combine(root, storedFileName));` },
+      { label: "GetFullPath containment guard nearby skipped", file: "Controllers/FilesController.cs", content: `var full = Path.GetFullPath(Request.Query["file"]);\nif (!full.StartsWith(root)) return BadRequest();\nreturn PhysicalFile(full, "text/plain");` },
+    ],
+    edges: [
+      { label: "new FileStream with Request.Form caught", file: "Controllers/FilesController.cs", content: `using var stream = new FileStream(Request.Form["file"], FileMode.Open);`, expectHit: true },
     ],
   },
   {
@@ -638,6 +756,24 @@ export const DOMAINS_4_TO_9_SPECS: RuleSequentialTestSpec[] = [
   },
 
   // ── DOMAIN 8: DESERIALIZATION & XML SECURITY (9 rules) ───────────────────
+  {
+    ruleId: "sec-fileupload-dotnet-client-filename",
+    domain: "ssrf-filesystem",
+    kind: "code",
+    vulnerability: "Client-supplied IFormFile.FileName used in server write path",
+    positives: [
+      { label: "Path.Combine with file.FileName", file: "src/Upload.cs", content: `var target = Path.Combine(uploadDir, file.FileName);`, expectedLine: 1 },
+      { label: "File.Create with formFile.FileName", file: "src/Upload.cs", content: `using var stream = System.IO.File.Create(Path.Combine(uploadDir, formFile.FileName));`, expectedLine: 1 },
+    ],
+    negatives: [
+      { label: "Server-generated random filename", file: "src/Upload.cs", content: `var target = Path.Combine(uploadDir, Path.GetRandomFileName());` },
+      { label: "Guid filename with metadata-only original name", file: "src/Upload.cs", content: `var original = file.FileName;\nvar target = Path.Combine(uploadDir, Guid.NewGuid().ToString("N"));` },
+    ],
+    edges: [
+      { label: "Two-step client filename variable caught", file: "src/Upload.cs", content: `var name = file.FileName;\nvar target = Path.Combine(uploadDir, name);`, expectHit: true },
+      { label: "Client filename stored but not used in path sink ignored", file: "src/Upload.cs", content: `var original = file.FileName;\nvar target = Path.Combine(uploadDir, safeId);`, expectHit: false },
+    ],
+  },
   {
     ruleId: "sec-deser-python-pickle-yaml",
     domain: "deserialization-xml",

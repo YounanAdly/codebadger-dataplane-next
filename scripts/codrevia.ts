@@ -45,6 +45,10 @@ const VERSION_PROBES: Record<ToolId, string[]> = {
   trivy: ["--version"],
   gitleaks: ["version"],
   "osv-scanner": ["--version"],
+  bandit: ["--version"],
+  gosec: ["-version"],
+  "eslint-plugin-security": ["--version"],
+  checkov: ["--version"],
 };
 
 interface ParsedArgs {

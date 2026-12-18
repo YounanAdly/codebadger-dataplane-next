@@ -21,6 +21,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BatchRecord, NormalizedFinding, ScanRunSummary } from "./types.ts";
 import { atomicWriteJson, type SyncReceipt } from "./sync-receipt.ts";
+import { remoteAdditiveFields, upgradeLegacyFinding } from "./finding-schema.ts";
 
 export interface SyncOptions {
   runId: string;
@@ -124,28 +125,48 @@ function clip(value: string | null | undefined, max: number): string | null {
  * Only real values are sent: an absent field stays absent, never guessed.
  */
 export function toRemoteFinding(finding: NormalizedFinding): Record<string, unknown> {
-  const external = finding.provenance.find((entry) => entry.tool !== "codrevia-native");
+  // Upgrade legacy v1 records in the payload without changing id/fingerprint.
+  const upgraded = upgradeLegacyFinding(finding);
+  const external = (upgraded.provenance ?? []).find((entry) => entry.tool !== "codrevia-native");
+  const additive = remoteAdditiveFields(upgraded);
   return {
-    fingerprint: finding.fingerprint,
-    severity: finding.severity,
+    fingerprint: upgraded.fingerprint,
+    severity: upgraded.severity,
     category: "security",
-    source: finding.source,
-    ruleId: clip(finding.nativeRuleId ?? external?.toolRuleId ?? external?.tool ?? null, 160),
-    title: finding.title.slice(0, 300),
-    file: finding.file.slice(0, 500),
-    line: finding.line,
-    lineEnd: finding.endLine ?? null,
-    tool: clip(finding.provenance.map((entry) => entry.tool).join(", "), 60),
-    cwe: clip(finding.cwe.join(", "), 80),
-    cve: clip(finding.cve.join(", "), 40),
-    packageName: clip(finding.package?.name, 200),
-    packageVersion: clip(finding.package?.version, 80),
-    confidence: clip(finding.confidence, 40),
-    validation: clip(finding.validation, 40),
-    explanation: clip(finding.description, 8000),
-    suggestion: clip(finding.remediation, 8000),
-    evidence: clip(finding.evidence, 8000),
-    references: finding.references.slice(0, 20),
+    source: upgraded.source,
+    ruleId: clip(upgraded.nativeRuleId ?? external?.toolRuleId ?? external?.tool ?? null, 160),
+    title: upgraded.title.slice(0, 300),
+    file: upgraded.file.slice(0, 500),
+    line: upgraded.line,
+    lineEnd: upgraded.endLine ?? null,
+    tool: clip((upgraded.provenance ?? []).map((entry) => entry.tool).join(", "), 60),
+    cwe: clip((upgraded.cwe ?? []).join(", "), 80),
+    cve: clip((upgraded.cve ?? []).join(", "), 40),
+    packageName: clip(upgraded.package?.name, 200),
+    packageVersion: clip(upgraded.package?.version, 80),
+    confidence: clip(upgraded.confidence, 40),
+    validation: clip(upgraded.validation, 40),
+    explanation: clip(upgraded.description, 8000),
+    suggestion: clip(upgraded.remediation, 8000),
+    evidence: clip(upgraded.evidence, 8000),
+    references: (upgraded.references ?? []).slice(0, 20),
+    schemaVersion: 2,
+    engineId: upgraded.engineId ?? null,
+    engineVersion: upgraded.engineVersion ?? null,
+    originalRuleId: upgraded.originalRuleId ?? null,
+    originalSeverity: upgraded.originalSeverity ?? null,
+    originalConfidence: upgraded.originalConfidence ?? null,
+    owasp: clip((upgraded.owasp ?? []).join(", "), 160) ?? null,
+    capec: clip((upgraded.capec ?? []).join(", "), 160) ?? null,
+    attack: clip((upgraded.attack ?? []).join(", "), 160) ?? null,
+    ghsa: clip((upgraded.ghsa ?? []).join(", "), 160) ?? null,
+    affectedRanges: (upgraded.affectedRanges ?? []).length ? upgraded.affectedRanges : null,
+    detectionMethod: upgraded.detectionMethod ?? null,
+    packageEcosystem: upgraded.packageIdentity?.ecosystem ?? upgraded.package?.ecosystem ?? null,
+    correlationKey: upgraded.correlationKey ?? null,
+    sourceProvenance: additive.sourceProvenance ?? null,
+    kev: upgraded.kev ?? null,
+    evidenceRef: upgraded.evidenceRef ?? null,
   };
 }
 

@@ -1,0 +1,3089 @@
+{
+  "schema": "codrevia.real-engine-performance.v1",
+  "generatedAt": "2026-12-18T19:22:16.085Z",
+  "environment": {
+    "platform": "darwin",
+    "release": "25.0.0",
+    "arch": "arm64",
+    "node": "v22.22.3",
+    "cpuModel": "Apple M3 Pro",
+    "cpuCount": 12,
+    "totalMemoryBytes": 19327352832,
+    "tmpdir": "/var/folders/sn/_2knv4vj0d71twqnyyf31m6r0000gn/T",
+    "toolRoot": "/Users/yabakhitnetways.com/.codrevia/tools-phase31",
+    "repoRoot": "/Users/yabakhitnetways.com/Documents/Projects/codebadger-dataplane-next",
+    "dataplaneCommit": "f9b77f2f5bb3ffa0000e1a5970c514de3f178129",
+    "dataplaneDirty": true
+  },
+  "method": {
+    "runsPerConfig": 5,
+    "cold": "fresh Node process per run wrapped with /usr/bin/time -l; fresh journal and temp staging",
+    "warm": "one fresh Node process running N sequential scans with modules loaded once (no separate warm-up), wrapped with /usr/bin/time -l",
+    "quantile": "linear interpolation between order statistics (R-7); with n=5 p95 sits just below max",
+    "externalTime": "/usr/bin/time -l user/sys aggregate Node and scanner descendants; maximum resident set size is peak single-process RSS in the process tree",
+    "commands": {
+      "cold": "/usr/bin/time -l node scripts/real-engine-benchmark.ts --case <id> --no-failure-matrix",
+      "warm": "/usr/bin/time -l node scripts/real-engine-warm.ts --case <id> --runs 5"
+    }
+  },
+  "fixtureDigest": "897e75f0cdc1bb579f80e1cd13b50da0bf94daea2a749e6c56572739da9fab54",
+  "configs": [
+    {
+      "id": "native-rules",
+      "label": "Codrevia native rules (7 synthetic categories)",
+      "engine": "native",
+      "expectedVersion": null,
+      "fixtureHashes": [
+        "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4",
+        "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941",
+        "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b",
+        "57b57cef1ce579ae465ed1570849c4335b2ae093e94e61a7dc30780c4d5b1c09",
+        "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b",
+        "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174",
+        "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+      ],
+      "fixtureFiles": 14,
+      "expected": 12,
+      "findings": 12,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 184.747,
+            "scannerDurationMs": null,
+            "processWallMs": 310,
+            "processUserMs": 360,
+            "processSystemMs": 80,
+            "processMaxRssBytes": 107085824,
+            "nodeCpuUserMs": 125.773,
+            "nodeCpuSystemMs": 25.385,
+            "nodeMaxRssBytes": 106774528,
+            "rssDeltaBytes": 13910016,
+            "heapDeltaBytes": 5924008,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4",
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941",
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b",
+              "57b57cef1ce579ae465ed1570849c4335b2ae093e94e61a7dc30780c4d5b1c09",
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b",
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174",
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 173.947,
+            "scannerDurationMs": null,
+            "processWallMs": 280,
+            "processUserMs": 340,
+            "processSystemMs": 70,
+            "processMaxRssBytes": 108085248,
+            "nodeCpuUserMs": 120.887,
+            "nodeCpuSystemMs": 23.919,
+            "nodeMaxRssBytes": 107741184,
+            "rssDeltaBytes": 13778944,
+            "heapDeltaBytes": 5998456,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4",
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941",
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b",
+              "57b57cef1ce579ae465ed1570849c4335b2ae093e94e61a7dc30780c4d5b1c09",
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b",
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174",
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 171.954,
+            "scannerDurationMs": null,
+            "processWallMs": 280,
+            "processUserMs": 340,
+            "processSystemMs": 70,
+            "processMaxRssBytes": 107921408,
+            "nodeCpuUserMs": 121.963,
+            "nodeCpuSystemMs": 24.125,
+            "nodeMaxRssBytes": 107610112,
+            "rssDeltaBytes": 13828096,
+            "heapDeltaBytes": 5902904,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4",
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941",
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b",
+              "57b57cef1ce579ae465ed1570849c4335b2ae093e94e61a7dc30780c4d5b1c09",
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b",
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174",
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 174.233,
+            "scannerDurationMs": null,
+            "processWallMs": 280,
+            "processUserMs": 340,
+            "processSystemMs": 70,
+            "processMaxRssBytes": 107708416,
+            "nodeCpuUserMs": 122.755,
+            "nodeCpuSystemMs": 24.387,
+            "nodeMaxRssBytes": 107315200,
+            "rssDeltaBytes": 13451264,
+            "heapDeltaBytes": 5998608,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4",
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941",
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b",
+              "57b57cef1ce579ae465ed1570849c4335b2ae093e94e61a7dc30780c4d5b1c09",
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b",
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174",
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 173.762,
+            "scannerDurationMs": null,
+            "processWallMs": 280,
+            "processUserMs": 340,
+            "processSystemMs": 70,
+            "processMaxRssBytes": 108134400,
+            "nodeCpuUserMs": 120.968,
+            "nodeCpuSystemMs": 24.331,
+            "nodeMaxRssBytes": 107806720,
+            "rssDeltaBytes": 13467648,
+            "heapDeltaBytes": 5886184,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4",
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941",
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b",
+              "57b57cef1ce579ae465ed1570849c4335b2ae093e94e61a7dc30780c4d5b1c09",
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b",
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174",
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 171.954,
+            "median": 173.947,
+            "mean": 175.729,
+            "p95": 182.644,
+            "max": 184.747
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 0,
+            "median": 0,
+            "mean": 0,
+            "p95": 0,
+            "max": 0
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 280,
+            "median": 280,
+            "mean": 286,
+            "p95": 304,
+            "max": 310
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 340,
+            "median": 340,
+            "mean": 344,
+            "p95": 356,
+            "max": 360
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 70,
+            "median": 70,
+            "mean": 72,
+            "p95": 78,
+            "max": 80
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 107085824,
+            "median": 107921408,
+            "mean": 107787059.2,
+            "p95": 108124569.6,
+            "max": 108134400
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 120.887,
+            "median": 121.963,
+            "mean": 122.469,
+            "p95": 125.169,
+            "max": 125.773
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 23.919,
+            "median": 24.331,
+            "mean": 24.429,
+            "p95": 25.185,
+            "max": 25.385
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 106774528,
+            "median": 107610112,
+            "mean": 107449548.8,
+            "p95": 107793612.8,
+            "max": 107806720
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 13451264,
+            "median": 13778944,
+            "mean": 13687193.6,
+            "p95": 13893632,
+            "max": 13910016
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": 5886184,
+            "median": 5924008,
+            "mean": 5942032,
+            "p95": 5998577.6,
+            "max": 5998608
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 172.721,
+            "scannerDurationMs": null,
+            "nodeCpuUserMs": 122.893,
+            "nodeCpuSystemMs": 23.611,
+            "nodeMaxRssBytes": 108707840,
+            "rssDeltaBytes": 13729792,
+            "heapDeltaBytes": 5974488,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 97.414,
+            "scannerDurationMs": null,
+            "nodeCpuUserMs": 42.282,
+            "nodeCpuSystemMs": 17.932,
+            "nodeMaxRssBytes": 109068288,
+            "rssDeltaBytes": 294912,
+            "heapDeltaBytes": -320976,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 94.188,
+            "scannerDurationMs": null,
+            "nodeCpuUserMs": 33.458,
+            "nodeCpuSystemMs": 16.532,
+            "nodeMaxRssBytes": 109969408,
+            "rssDeltaBytes": 917504,
+            "heapDeltaBytes": 1281496,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 93.76,
+            "scannerDurationMs": null,
+            "nodeCpuUserMs": 16.846,
+            "nodeCpuSystemMs": 16.578,
+            "nodeMaxRssBytes": 110100480,
+            "rssDeltaBytes": 98304,
+            "heapDeltaBytes": -2328704,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 93.086,
+            "scannerDurationMs": null,
+            "nodeCpuUserMs": 17.438,
+            "nodeCpuSystemMs": 17.159,
+            "nodeMaxRssBytes": 110133248,
+            "rssDeltaBytes": 16384,
+            "heapDeltaBytes": 1002928,
+            "findings": 12,
+            "tp": 12,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          }
+        ],
+        "batch": {
+          "processWallMs": 640,
+          "processUserMs": 550,
+          "processSystemMs": 220,
+          "processMaxRssBytes": 110133248,
+          "perRunUserMs": 110,
+          "perRunSystemMs": 44
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 93.086,
+            "median": 94.188,
+            "mean": 110.234,
+            "p95": 157.66,
+            "max": 172.721
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 0,
+            "median": 0,
+            "mean": 0,
+            "p95": 0,
+            "max": 0
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 16.846,
+            "median": 33.458,
+            "mean": 46.583,
+            "p95": 106.771,
+            "max": 122.893
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 16.532,
+            "median": 17.159,
+            "mean": 18.362,
+            "p95": 22.475,
+            "max": 23.611
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 108707840,
+            "median": 109969408,
+            "mean": 109595852.8,
+            "p95": 110126694.4,
+            "max": 110133248
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 16384,
+            "median": 294912,
+            "mean": 3011379.2,
+            "p95": 11167334.4,
+            "max": 13729792
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -2328704,
+            "median": 1002928,
+            "mean": 1121846.4,
+            "p95": 5035889.6,
+            "max": 5974488
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 173.947,
+        "scanWallMedianWarmMs": 94.188,
+        "scanWallDeltaMs": -79.759,
+        "scanWallDeltaPct": -45.85
+      }
+    },
+    {
+      "id": "bandit-python",
+      "label": "Bandit 1.9.4 (Python)",
+      "engine": "bandit",
+      "expectedVersion": "1.9.4",
+      "fixtureHashes": [
+        "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4"
+      ],
+      "fixtureFiles": 2,
+      "expected": 2,
+      "findings": 5,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 278.908,
+            "scannerDurationMs": 90,
+            "processWallMs": 390,
+            "processUserMs": 380,
+            "processSystemMs": 80,
+            "processMaxRssBytes": 100319232,
+            "nodeCpuUserMs": 41.9,
+            "nodeCpuSystemMs": 7.075,
+            "nodeMaxRssBytes": 100319232,
+            "rssDeltaBytes": 5570560,
+            "heapDeltaBytes": 17792,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 221.45,
+            "scannerDurationMs": 95,
+            "processWallMs": 330,
+            "processUserMs": 370,
+            "processSystemMs": 60,
+            "processMaxRssBytes": 100204544,
+            "nodeCpuUserMs": 41.287,
+            "nodeCpuSystemMs": 6.911,
+            "nodeMaxRssBytes": 100204544,
+            "rssDeltaBytes": 5652480,
+            "heapDeltaBytes": 107688,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 218.011,
+            "scannerDurationMs": 90,
+            "processWallMs": 330,
+            "processUserMs": 370,
+            "processSystemMs": 60,
+            "processMaxRssBytes": 100384768,
+            "nodeCpuUserMs": 41.052,
+            "nodeCpuSystemMs": 7.065,
+            "nodeMaxRssBytes": 100384768,
+            "rssDeltaBytes": 5423104,
+            "heapDeltaBytes": 112976,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 217.387,
+            "scannerDurationMs": 91,
+            "processWallMs": 330,
+            "processUserMs": 370,
+            "processSystemMs": 60,
+            "processMaxRssBytes": 100155392,
+            "nodeCpuUserMs": 41.316,
+            "nodeCpuSystemMs": 7.334,
+            "nodeMaxRssBytes": 100155392,
+            "rssDeltaBytes": 5554176,
+            "heapDeltaBytes": 105832,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 217.195,
+            "scannerDurationMs": 90,
+            "processWallMs": 330,
+            "processUserMs": 370,
+            "processSystemMs": 60,
+            "processMaxRssBytes": 99483648,
+            "nodeCpuUserMs": 41.143,
+            "nodeCpuSystemMs": 7.23,
+            "nodeMaxRssBytes": 99483648,
+            "rssDeltaBytes": 5308416,
+            "heapDeltaBytes": 106344,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3,
+            "fixtureHashes": [
+              "6ee330d7b07ed0ea1c2461b7a89e43a7294d3401f1bca24c3d829a140705c3d4"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 217.195,
+            "median": 218.011,
+            "mean": 230.59,
+            "p95": 267.416,
+            "max": 278.908
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 90,
+            "median": 90,
+            "mean": 91.2,
+            "p95": 94.2,
+            "max": 95
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 330,
+            "median": 330,
+            "mean": 342,
+            "p95": 378,
+            "max": 390
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 370,
+            "median": 370,
+            "mean": 372,
+            "p95": 378,
+            "max": 380
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 60,
+            "median": 60,
+            "mean": 64,
+            "p95": 76,
+            "max": 80
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 99483648,
+            "median": 100204544,
+            "mean": 100109516.8,
+            "p95": 100371660.8,
+            "max": 100384768
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 41.052,
+            "median": 41.287,
+            "mean": 41.34,
+            "p95": 41.783,
+            "max": 41.9
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 6.911,
+            "median": 7.075,
+            "mean": 7.123,
+            "p95": 7.313,
+            "max": 7.334
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 99483648,
+            "median": 100204544,
+            "mean": 100109516.8,
+            "p95": 100371660.8,
+            "max": 100384768
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 5308416,
+            "median": 5554176,
+            "mean": 5501747.2,
+            "p95": 5636096,
+            "max": 5652480
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": 17792,
+            "median": 106344,
+            "mean": 90126.4,
+            "p95": 111918.4,
+            "max": 112976
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 217.956,
+            "scannerDurationMs": 91,
+            "nodeCpuUserMs": 41.913,
+            "nodeCpuSystemMs": 7.19,
+            "nodeMaxRssBytes": 100171776,
+            "rssDeltaBytes": 5505024,
+            "heapDeltaBytes": 113096,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 217.254,
+            "scannerDurationMs": 99,
+            "nodeCpuUserMs": 3.861,
+            "nodeCpuSystemMs": 3.495,
+            "nodeMaxRssBytes": 100171776,
+            "rssDeltaBytes": 196608,
+            "heapDeltaBytes": 716880,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 225.826,
+            "scannerDurationMs": 98,
+            "nodeCpuUserMs": 3.036,
+            "nodeCpuSystemMs": 3.661,
+            "nodeMaxRssBytes": 100171776,
+            "rssDeltaBytes": 81920,
+            "heapDeltaBytes": 593488,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 196.908,
+            "scannerDurationMs": 90,
+            "nodeCpuUserMs": 3.21,
+            "nodeCpuSystemMs": 4.11,
+            "nodeMaxRssBytes": 100171776,
+            "rssDeltaBytes": 114688,
+            "heapDeltaBytes": 571808,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 197.159,
+            "scannerDurationMs": 92,
+            "nodeCpuUserMs": 2.435,
+            "nodeCpuSystemMs": 3.45,
+            "nodeMaxRssBytes": 100171776,
+            "rssDeltaBytes": 425984,
+            "heapDeltaBytes": 527776,
+            "findings": 5,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 3
+          }
+        ],
+        "batch": {
+          "processWallMs": 1140,
+          "processUserMs": 990,
+          "processSystemMs": 220,
+          "processMaxRssBytes": 100171776,
+          "perRunUserMs": 198,
+          "perRunSystemMs": 44
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 196.908,
+            "median": 217.254,
+            "mean": 211.021,
+            "p95": 224.252,
+            "max": 225.826
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 90,
+            "median": 92,
+            "mean": 94,
+            "p95": 98.8,
+            "max": 99
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 2.435,
+            "median": 3.21,
+            "mean": 10.891,
+            "p95": 34.303,
+            "max": 41.913
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 3.45,
+            "median": 3.661,
+            "mean": 4.381,
+            "p95": 6.574,
+            "max": 7.19
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100171776,
+            "median": 100171776,
+            "mean": 100171776,
+            "p95": 100171776,
+            "max": 100171776
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 81920,
+            "median": 196608,
+            "mean": 1264844.8,
+            "p95": 4489216,
+            "max": 5505024
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": 113096,
+            "median": 571808,
+            "mean": 504609.6,
+            "p95": 692201.6,
+            "max": 716880
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 218.011,
+        "scanWallMedianWarmMs": 217.254,
+        "scanWallDeltaMs": -0.757,
+        "scanWallDeltaPct": -0.35
+      }
+    },
+    {
+      "id": "gosec-go",
+      "label": "gosec 2.30.0 (Go)",
+      "engine": "gosec",
+      "expectedVersion": "2.30.0",
+      "fixtureHashes": [
+        "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941"
+      ],
+      "fixtureFiles": 2,
+      "expected": 1,
+      "findings": 3,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 434.817,
+            "scannerDurationMs": 279,
+            "processWallMs": 540,
+            "processUserMs": 430,
+            "processSystemMs": 370,
+            "processMaxRssBytes": 99762176,
+            "nodeCpuUserMs": 41.661,
+            "nodeCpuSystemMs": 7.547,
+            "nodeMaxRssBytes": 99762176,
+            "rssDeltaBytes": 5390336,
+            "heapDeltaBytes": 15464,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2,
+            "fixtureHashes": [
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 200.526,
+            "scannerDurationMs": 131,
+            "processWallMs": 310,
+            "processUserMs": 410,
+            "processSystemMs": 300,
+            "processMaxRssBytes": 101220352,
+            "nodeCpuUserMs": 42.127,
+            "nodeCpuSystemMs": 7.753,
+            "nodeMaxRssBytes": 101220352,
+            "rssDeltaBytes": 5455872,
+            "heapDeltaBytes": 7424,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2,
+            "fixtureHashes": [
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 193.327,
+            "scannerDurationMs": 124,
+            "processWallMs": 300,
+            "processUserMs": 410,
+            "processSystemMs": 270,
+            "processMaxRssBytes": 100335616,
+            "nodeCpuUserMs": 40.556,
+            "nodeCpuSystemMs": 7.25,
+            "nodeMaxRssBytes": 100335616,
+            "rssDeltaBytes": 5603328,
+            "heapDeltaBytes": 16584,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2,
+            "fixtureHashes": [
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 201.174,
+            "scannerDurationMs": 126,
+            "processWallMs": 310,
+            "processUserMs": 420,
+            "processSystemMs": 270,
+            "processMaxRssBytes": 99549184,
+            "nodeCpuUserMs": 44.656,
+            "nodeCpuSystemMs": 7.024,
+            "nodeMaxRssBytes": 99549184,
+            "rssDeltaBytes": 5439488,
+            "heapDeltaBytes": -79688,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2,
+            "fixtureHashes": [
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 199.359,
+            "scannerDurationMs": 132,
+            "processWallMs": 310,
+            "processUserMs": 420,
+            "processSystemMs": 330,
+            "processMaxRssBytes": 99860480,
+            "nodeCpuUserMs": 40.532,
+            "nodeCpuSystemMs": 6.513,
+            "nodeMaxRssBytes": 99860480,
+            "rssDeltaBytes": 5390336,
+            "heapDeltaBytes": 12696,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2,
+            "fixtureHashes": [
+              "125002df837c7e8a4b6c0fd9f8e469ec361b6055418345c27ccdedfd403f1941"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 193.327,
+            "median": 200.526,
+            "mean": 245.841,
+            "p95": 388.088,
+            "max": 434.817
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 124,
+            "median": 131,
+            "mean": 158.4,
+            "p95": 249.6,
+            "max": 279
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 300,
+            "median": 310,
+            "mean": 354,
+            "p95": 494,
+            "max": 540
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 410,
+            "median": 420,
+            "mean": 418,
+            "p95": 428,
+            "max": 430
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 270,
+            "median": 300,
+            "mean": 308,
+            "p95": 362,
+            "max": 370
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 99549184,
+            "median": 99860480,
+            "mean": 100145561.6,
+            "p95": 101043404.8,
+            "max": 101220352
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 40.532,
+            "median": 41.661,
+            "mean": 41.906,
+            "p95": 44.15,
+            "max": 44.656
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 6.513,
+            "median": 7.25,
+            "mean": 7.217,
+            "p95": 7.712,
+            "max": 7.753
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 99549184,
+            "median": 99860480,
+            "mean": 100145561.6,
+            "p95": 101043404.8,
+            "max": 101220352
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 5390336,
+            "median": 5439488,
+            "mean": 5455872,
+            "p95": 5573836.8,
+            "max": 5603328
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -79688,
+            "median": 12696,
+            "mean": -5504,
+            "p95": 16360,
+            "max": 16584
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 195.422,
+            "scannerDurationMs": 127,
+            "nodeCpuUserMs": 40.4,
+            "nodeCpuSystemMs": 7.261,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 5570560,
+            "heapDeltaBytes": -88624,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 174.524,
+            "scannerDurationMs": 127,
+            "nodeCpuUserMs": 4.2,
+            "nodeCpuSystemMs": 4.076,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 278528,
+            "heapDeltaBytes": 622616,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 175.057,
+            "scannerDurationMs": 128,
+            "nodeCpuUserMs": 3.419,
+            "nodeCpuSystemMs": 4.138,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 81920,
+            "heapDeltaBytes": 525376,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 171.6,
+            "scannerDurationMs": 125,
+            "nodeCpuUserMs": 3.346,
+            "nodeCpuSystemMs": 4.121,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 81920,
+            "heapDeltaBytes": 502768,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 175.025,
+            "scannerDurationMs": 130,
+            "nodeCpuUserMs": 2.803,
+            "nodeCpuSystemMs": 3.883,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 16384,
+            "heapDeltaBytes": 475256,
+            "findings": 3,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 2
+          }
+        ],
+        "batch": {
+          "processWallMs": 980,
+          "processUserMs": 1190,
+          "processSystemMs": 1320,
+          "processMaxRssBytes": 100728832,
+          "perRunUserMs": 238,
+          "perRunSystemMs": 264
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 171.6,
+            "median": 175.025,
+            "mean": 178.326,
+            "p95": 191.349,
+            "max": 195.422
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 125,
+            "median": 127,
+            "mean": 127.4,
+            "p95": 129.6,
+            "max": 130
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 2.803,
+            "median": 3.419,
+            "mean": 10.834,
+            "p95": 33.16,
+            "max": 40.4
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 3.883,
+            "median": 4.121,
+            "mean": 4.696,
+            "p95": 6.636,
+            "max": 7.261
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100728832,
+            "median": 100728832,
+            "mean": 100728832,
+            "p95": 100728832,
+            "max": 100728832
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 16384,
+            "median": 81920,
+            "mean": 1205862.4,
+            "p95": 4512153.6,
+            "max": 5570560
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -88624,
+            "median": 502768,
+            "mean": 407478.4,
+            "p95": 603168,
+            "max": 622616
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 200.526,
+        "scanWallMedianWarmMs": 175.025,
+        "scanWallDeltaMs": -25.501,
+        "scanWallDeltaPct": -12.72
+      }
+    },
+    {
+      "id": "eslint-plugin-security-js-ts",
+      "label": "eslint-plugin-security 4.2.1 via managed wrapper (JS/TS)",
+      "engine": "eslint-plugin-security",
+      "expectedVersion": "4.2.1",
+      "fixtureHashes": [
+        "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b"
+      ],
+      "fixtureFiles": 2,
+      "expected": 2,
+      "findings": 2,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 524.606,
+            "scannerDurationMs": 392,
+            "processWallMs": 750,
+            "processUserMs": 560,
+            "processSystemMs": 150,
+            "processMaxRssBytes": 169918464,
+            "nodeCpuUserMs": 40.454,
+            "nodeCpuSystemMs": 8.01,
+            "nodeMaxRssBytes": 92143616,
+            "rssDeltaBytes": 7487488,
+            "heapDeltaBytes": -167304,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 356.966,
+            "scannerDurationMs": 287,
+            "processWallMs": 470,
+            "processUserMs": 520,
+            "processSystemMs": 90,
+            "processMaxRssBytes": 170377216,
+            "nodeCpuUserMs": 40.28,
+            "nodeCpuSystemMs": 6.282,
+            "nodeMaxRssBytes": 99565568,
+            "rssDeltaBytes": 5472256,
+            "heapDeltaBytes": -72072,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 355.909,
+            "scannerDurationMs": 284,
+            "processWallMs": 460,
+            "processUserMs": 520,
+            "processSystemMs": 90,
+            "processMaxRssBytes": 170491904,
+            "nodeCpuUserMs": 39.912,
+            "nodeCpuSystemMs": 6.603,
+            "nodeMaxRssBytes": 99745792,
+            "rssDeltaBytes": 5439488,
+            "heapDeltaBytes": -69424,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 354.397,
+            "scannerDurationMs": 282,
+            "processWallMs": 460,
+            "processUserMs": 530,
+            "processSystemMs": 90,
+            "processMaxRssBytes": 169656320,
+            "nodeCpuUserMs": 43.375,
+            "nodeCpuSystemMs": 7.079,
+            "nodeMaxRssBytes": 99958784,
+            "rssDeltaBytes": 5275648,
+            "heapDeltaBytes": -174216,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 360.005,
+            "scannerDurationMs": 290,
+            "processWallMs": 470,
+            "processUserMs": 530,
+            "processSystemMs": 90,
+            "processMaxRssBytes": 170442752,
+            "nodeCpuUserMs": 40.466,
+            "nodeCpuSystemMs": 6.363,
+            "nodeMaxRssBytes": 100581376,
+            "rssDeltaBytes": 5521408,
+            "heapDeltaBytes": -69872,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "67dd71118132d8370b3729dab3e26500009830a57ac8d284db1a88337344236b"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 354.397,
+            "median": 356.966,
+            "mean": 390.377,
+            "p95": 491.686,
+            "max": 524.606
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 282,
+            "median": 287,
+            "mean": 307,
+            "p95": 371.6,
+            "max": 392
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 460,
+            "median": 470,
+            "mean": 522,
+            "p95": 694,
+            "max": 750
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 520,
+            "median": 530,
+            "mean": 532,
+            "p95": 554,
+            "max": 560
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 90,
+            "median": 90,
+            "mean": 102,
+            "p95": 138,
+            "max": 150
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 169656320,
+            "median": 170377216,
+            "mean": 170177331.2,
+            "p95": 170482073.6,
+            "max": 170491904
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 39.912,
+            "median": 40.454,
+            "mean": 40.897,
+            "p95": 42.793,
+            "max": 43.375
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 6.282,
+            "median": 6.603,
+            "mean": 6.867,
+            "p95": 7.824,
+            "max": 8.01
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 92143616,
+            "median": 99745792,
+            "mean": 98399027.2,
+            "p95": 100456857.6,
+            "max": 100581376
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 5275648,
+            "median": 5472256,
+            "mean": 5839257.6,
+            "p95": 7094272,
+            "max": 7487488
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -174216,
+            "median": -72072,
+            "mean": -110577.6,
+            "p95": -69513.6,
+            "max": -69424
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 352.909,
+            "scannerDurationMs": 283,
+            "nodeCpuUserMs": 39.64,
+            "nodeCpuSystemMs": 6.269,
+            "nodeMaxRssBytes": 100696064,
+            "rssDeltaBytes": 5423104,
+            "heapDeltaBytes": -74920,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 328.843,
+            "scannerDurationMs": 282,
+            "nodeCpuUserMs": 3.41,
+            "nodeCpuSystemMs": 3.211,
+            "nodeMaxRssBytes": 100696064,
+            "rssDeltaBytes": 163840,
+            "heapDeltaBytes": 566784,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 332.32,
+            "scannerDurationMs": 282,
+            "nodeCpuUserMs": 2.763,
+            "nodeCpuSystemMs": 3.251,
+            "nodeMaxRssBytes": 100696064,
+            "rssDeltaBytes": 98304,
+            "heapDeltaBytes": 466344,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 332.738,
+            "scannerDurationMs": 282,
+            "nodeCpuUserMs": 2.562,
+            "nodeCpuSystemMs": 3.17,
+            "nodeMaxRssBytes": 100696064,
+            "rssDeltaBytes": 114688,
+            "heapDeltaBytes": 449464,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 331.412,
+            "scannerDurationMs": 283,
+            "nodeCpuUserMs": 2.642,
+            "nodeCpuSystemMs": 3.233,
+            "nodeMaxRssBytes": 100696064,
+            "rssDeltaBytes": 49152,
+            "heapDeltaBytes": 436064,
+            "findings": 2,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          }
+        ],
+        "batch": {
+          "processWallMs": 1770,
+          "processUserMs": 1740,
+          "processSystemMs": 330,
+          "processMaxRssBytes": 170672128,
+          "perRunUserMs": 348,
+          "perRunSystemMs": 66
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 328.843,
+            "median": 332.32,
+            "mean": 335.644,
+            "p95": 348.875,
+            "max": 352.909
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 282,
+            "median": 282,
+            "mean": 282.4,
+            "p95": 283,
+            "max": 283
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 2.562,
+            "median": 2.763,
+            "mean": 10.203,
+            "p95": 32.394,
+            "max": 39.64
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 3.17,
+            "median": 3.233,
+            "mean": 3.827,
+            "p95": 5.665,
+            "max": 6.269
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100696064,
+            "median": 100696064,
+            "mean": 100696064,
+            "p95": 100696064,
+            "max": 100696064
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 49152,
+            "median": 114688,
+            "mean": 1169817.6,
+            "p95": 4371251.2,
+            "max": 5423104
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -74920,
+            "median": 449464,
+            "mean": 368747.2,
+            "p95": 546696,
+            "max": 566784
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 356.966,
+        "scanWallMedianWarmMs": 332.32,
+        "scanWallDeltaMs": -24.646,
+        "scanWallDeltaPct": -6.9
+      }
+    },
+    {
+      "id": "checkov-terraform",
+      "label": "Checkov 3.4.15 (Terraform)",
+      "engine": "checkov",
+      "expectedVersion": "3.4.15",
+      "fixtureHashes": [
+        "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b"
+      ],
+      "fixtureFiles": 2,
+      "expected": 2,
+      "findings": 20,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 3025.756,
+            "scannerDurationMs": 1273,
+            "processWallMs": 3130,
+            "processUserMs": 2260,
+            "processSystemMs": 510,
+            "processMaxRssBytes": 220561408,
+            "nodeCpuUserMs": 41.625,
+            "nodeCpuSystemMs": 7.346,
+            "nodeMaxRssBytes": 100581376,
+            "rssDeltaBytes": 5636096,
+            "heapDeltaBytes": 930616,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18,
+            "fixtureHashes": [
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2452.994,
+            "scannerDurationMs": 1228,
+            "processWallMs": 2560,
+            "processUserMs": 2200,
+            "processSystemMs": 450,
+            "processMaxRssBytes": 220413952,
+            "nodeCpuUserMs": 42.38,
+            "nodeCpuSystemMs": 7.892,
+            "nodeMaxRssBytes": 99270656,
+            "rssDeltaBytes": 5406720,
+            "heapDeltaBytes": 930064,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18,
+            "fixtureHashes": [
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2436.164,
+            "scannerDurationMs": 1231,
+            "processWallMs": 2550,
+            "processUserMs": 2210,
+            "processSystemMs": 430,
+            "processMaxRssBytes": 220381184,
+            "nodeCpuUserMs": 42.634,
+            "nodeCpuSystemMs": 6.934,
+            "nodeMaxRssBytes": 100663296,
+            "rssDeltaBytes": 5652480,
+            "heapDeltaBytes": 926704,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18,
+            "fixtureHashes": [
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2438.36,
+            "scannerDurationMs": 1227,
+            "processWallMs": 2550,
+            "processUserMs": 2200,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 220413952,
+            "nodeCpuUserMs": 42.325,
+            "nodeCpuSystemMs": 7.346,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 5537792,
+            "heapDeltaBytes": 829864,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18,
+            "fixtureHashes": [
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2457.327,
+            "scannerDurationMs": 1250,
+            "processWallMs": 2560,
+            "processUserMs": 2210,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 220790784,
+            "nodeCpuUserMs": 42.438,
+            "nodeCpuSystemMs": 7.443,
+            "nodeMaxRssBytes": 100270080,
+            "rssDeltaBytes": 5455872,
+            "heapDeltaBytes": 932704,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18,
+            "fixtureHashes": [
+              "b3fc99e0d546075cc8838a717242cd38666b2344ba92828db682567741d9f91b"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2436.164,
+            "median": 2452.994,
+            "mean": 2562.12,
+            "p95": 2912.07,
+            "max": 3025.756
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1227,
+            "median": 1231,
+            "mean": 1241.8,
+            "p95": 1268.4,
+            "max": 1273
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 2550,
+            "median": 2560,
+            "mean": 2670,
+            "p95": 3016,
+            "max": 3130
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 2200,
+            "median": 2210,
+            "mean": 2216,
+            "p95": 2250,
+            "max": 2260
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 430,
+            "median": 440,
+            "mean": 454,
+            "p95": 498,
+            "max": 510
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 220381184,
+            "median": 220413952,
+            "mean": 220512256,
+            "p95": 220744908.8,
+            "max": 220790784
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 41.625,
+            "median": 42.38,
+            "mean": 42.28,
+            "p95": 42.595,
+            "max": 42.634
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 6.934,
+            "median": 7.346,
+            "mean": 7.392,
+            "p95": 7.802,
+            "max": 7.892
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 99270656,
+            "median": 100581376,
+            "mean": 100302848,
+            "p95": 100715724.8,
+            "max": 100728832
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 5406720,
+            "median": 5537792,
+            "mean": 5537792,
+            "p95": 5649203.2,
+            "max": 5652480
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": 829864,
+            "median": 930064,
+            "mean": 909990.4,
+            "p95": 932286.4,
+            "max": 932704
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2426.684,
+            "scannerDurationMs": 1217,
+            "nodeCpuUserMs": 44.506,
+            "nodeCpuSystemMs": 7.251,
+            "nodeMaxRssBytes": 100810752,
+            "rssDeltaBytes": 5718016,
+            "heapDeltaBytes": 828216,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2392.799,
+            "scannerDurationMs": 1211,
+            "nodeCpuUserMs": 4.219,
+            "nodeCpuSystemMs": 4.052,
+            "nodeMaxRssBytes": 100810752,
+            "rssDeltaBytes": 491520,
+            "heapDeltaBytes": 1442608,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2408.82,
+            "scannerDurationMs": 1216,
+            "nodeCpuUserMs": 3.668,
+            "nodeCpuSystemMs": 4.191,
+            "nodeMaxRssBytes": 101662720,
+            "rssDeltaBytes": 1277952,
+            "heapDeltaBytes": 1340336,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2498.859,
+            "scannerDurationMs": 1276,
+            "nodeCpuUserMs": 11.013,
+            "nodeCpuSystemMs": 5.407,
+            "nodeMaxRssBytes": 101859328,
+            "rssDeltaBytes": -4685824,
+            "heapDeltaBytes": -3428120,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2389.401,
+            "scannerDurationMs": 1193,
+            "nodeCpuUserMs": 11.206,
+            "nodeCpuSystemMs": 4.786,
+            "nodeMaxRssBytes": 101859328,
+            "rssDeltaBytes": -294912,
+            "heapDeltaBytes": 70168,
+            "findings": 20,
+            "tp": 2,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 18
+          }
+        ],
+        "batch": {
+          "processWallMs": 12200,
+          "processUserMs": 10150,
+          "processSystemMs": 2080,
+          "processMaxRssBytes": 220561408,
+          "perRunUserMs": 2030,
+          "perRunSystemMs": 416
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2389.401,
+            "median": 2408.82,
+            "mean": 2423.313,
+            "p95": 2484.424,
+            "max": 2498.859
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1193,
+            "median": 1216,
+            "mean": 1222.6,
+            "p95": 1264.2,
+            "max": 1276
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 3.668,
+            "median": 11.013,
+            "mean": 14.922,
+            "p95": 37.846,
+            "max": 44.506
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 4.052,
+            "median": 4.786,
+            "mean": 5.137,
+            "p95": 6.882,
+            "max": 7.251
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100810752,
+            "median": 101662720,
+            "mean": 101400576,
+            "p95": 101859328,
+            "max": 101859328
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": -4685824,
+            "median": 491520,
+            "mean": 501350.4,
+            "p95": 4830003.2,
+            "max": 5718016
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -3428120,
+            "median": 828216,
+            "mean": 50641.6,
+            "p95": 1422153.6,
+            "max": 1442608
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 2452.994,
+        "scanWallMedianWarmMs": 2408.82,
+        "scanWallDeltaMs": -44.174,
+        "scanWallDeltaPct": -1.8
+      }
+    },
+    {
+      "id": "checkov-docker",
+      "label": "Checkov 3.4.15 (Dockerfile)",
+      "engine": "checkov",
+      "expectedVersion": "3.4.15",
+      "fixtureHashes": [
+        "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174"
+      ],
+      "fixtureFiles": 2,
+      "expected": 3,
+      "findings": 3,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2562.096,
+            "scannerDurationMs": 1357,
+            "processWallMs": 2680,
+            "processUserMs": 2260,
+            "processSystemMs": 470,
+            "processMaxRssBytes": 220381184,
+            "nodeCpuUserMs": 40.226,
+            "nodeCpuSystemMs": 7.201,
+            "nodeMaxRssBytes": 99008512,
+            "rssDeltaBytes": 5537792,
+            "heapDeltaBytes": -9816,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2444.333,
+            "scannerDurationMs": 1202,
+            "processWallMs": 2550,
+            "processUserMs": 2190,
+            "processSystemMs": 450,
+            "processMaxRssBytes": 220200960,
+            "nodeCpuUserMs": 40.288,
+            "nodeCpuSystemMs": 7.636,
+            "nodeMaxRssBytes": 100728832,
+            "rssDeltaBytes": 5455872,
+            "heapDeltaBytes": -113208,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2517.349,
+            "scannerDurationMs": 1287,
+            "processWallMs": 2630,
+            "processUserMs": 2240,
+            "processSystemMs": 460,
+            "processMaxRssBytes": 220151808,
+            "nodeCpuUserMs": 40.52,
+            "nodeCpuSystemMs": 7.333,
+            "nodeMaxRssBytes": 99631104,
+            "rssDeltaBytes": 5505024,
+            "heapDeltaBytes": -16544,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2428.648,
+            "scannerDurationMs": 1215,
+            "processWallMs": 2540,
+            "processUserMs": 2180,
+            "processSystemMs": 450,
+            "processMaxRssBytes": 220299264,
+            "nodeCpuUserMs": 42.301,
+            "nodeCpuSystemMs": 7.715,
+            "nodeMaxRssBytes": 101138432,
+            "rssDeltaBytes": 5275648,
+            "heapDeltaBytes": -10464,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2455.599,
+            "scannerDurationMs": 1227,
+            "processWallMs": 2570,
+            "processUserMs": 2210,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 220200960,
+            "nodeCpuUserMs": 40.664,
+            "nodeCpuSystemMs": 7.18,
+            "nodeMaxRssBytes": 100417536,
+            "rssDeltaBytes": 5636096,
+            "heapDeltaBytes": -102856,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "89a7759cee98319a7c626aa0b6502faea6c8a769e45e6ba68be5faf10538a174"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2428.648,
+            "median": 2455.599,
+            "mean": 2481.605,
+            "p95": 2553.147,
+            "max": 2562.096
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1202,
+            "median": 1227,
+            "mean": 1257.6,
+            "p95": 1343,
+            "max": 1357
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 2540,
+            "median": 2570,
+            "mean": 2594,
+            "p95": 2670,
+            "max": 2680
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 2180,
+            "median": 2210,
+            "mean": 2216,
+            "p95": 2256,
+            "max": 2260
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 440,
+            "median": 450,
+            "mean": 454,
+            "p95": 468,
+            "max": 470
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 220151808,
+            "median": 220200960,
+            "mean": 220246835.2,
+            "p95": 220364800,
+            "max": 220381184
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 40.226,
+            "median": 40.52,
+            "mean": 40.8,
+            "p95": 41.974,
+            "max": 42.301
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 7.18,
+            "median": 7.333,
+            "mean": 7.413,
+            "p95": 7.699,
+            "max": 7.715
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 99008512,
+            "median": 100417536,
+            "mean": 100184883.2,
+            "p95": 101056512,
+            "max": 101138432
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 5275648,
+            "median": 5505024,
+            "mean": 5482086.4,
+            "p95": 5616435.2,
+            "max": 5636096
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -113208,
+            "median": -16544,
+            "mean": -50577.6,
+            "p95": -9945.6,
+            "max": -9816
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2430.65,
+            "scannerDurationMs": 1212,
+            "nodeCpuUserMs": 40.911,
+            "nodeCpuSystemMs": 7.277,
+            "nodeMaxRssBytes": 100302848,
+            "rssDeltaBytes": 5554176,
+            "heapDeltaBytes": -103384,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2426.272,
+            "scannerDurationMs": 1240,
+            "nodeCpuUserMs": 3.734,
+            "nodeCpuSystemMs": 3.666,
+            "nodeMaxRssBytes": 100302848,
+            "rssDeltaBytes": 245760,
+            "heapDeltaBytes": 592048,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2440.754,
+            "scannerDurationMs": 1237,
+            "nodeCpuUserMs": 3.331,
+            "nodeCpuSystemMs": 3.686,
+            "nodeMaxRssBytes": 100302848,
+            "rssDeltaBytes": 131072,
+            "heapDeltaBytes": 542608,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2414.338,
+            "scannerDurationMs": 1231,
+            "nodeCpuUserMs": 9.992,
+            "nodeCpuSystemMs": 5.025,
+            "nodeMaxRssBytes": 101482496,
+            "rssDeltaBytes": -3948544,
+            "heapDeltaBytes": -857640,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2389.323,
+            "scannerDurationMs": 1203,
+            "nodeCpuUserMs": 9.211,
+            "nodeCpuSystemMs": 4.679,
+            "nodeMaxRssBytes": 101482496,
+            "rssDeltaBytes": -557056,
+            "heapDeltaBytes": 98264,
+            "findings": 3,
+            "tp": 3,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          }
+        ],
+        "batch": {
+          "processWallMs": 12190,
+          "processUserMs": 10110,
+          "processSystemMs": 2100,
+          "processMaxRssBytes": 220266496,
+          "perRunUserMs": 2022,
+          "perRunSystemMs": 420
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2389.323,
+            "median": 2426.272,
+            "mean": 2420.267,
+            "p95": 2438.733,
+            "max": 2440.754
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1203,
+            "median": 1231,
+            "mean": 1224.6,
+            "p95": 1239.4,
+            "max": 1240
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 3.331,
+            "median": 9.211,
+            "mean": 13.436,
+            "p95": 34.727,
+            "max": 40.911
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 3.666,
+            "median": 4.679,
+            "mean": 4.867,
+            "p95": 6.827,
+            "max": 7.277
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100302848,
+            "median": 100302848,
+            "mean": 100774707.2,
+            "p95": 101482496,
+            "max": 101482496
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": -3948544,
+            "median": 131072,
+            "mean": 285081.6,
+            "p95": 4492492.8,
+            "max": 5554176
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -857640,
+            "median": 98264,
+            "mean": 54379.2,
+            "p95": 582160,
+            "max": 592048
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 2455.599,
+        "scanWallMedianWarmMs": 2426.272,
+        "scanWallDeltaMs": -29.327,
+        "scanWallDeltaPct": -1.19
+      }
+    },
+    {
+      "id": "checkov-k8s",
+      "label": "Checkov 3.4.15 (Kubernetes)",
+      "engine": "checkov",
+      "expectedVersion": "3.4.15",
+      "fixtureHashes": [
+        "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+      ],
+      "fixtureFiles": 2,
+      "expected": 4,
+      "findings": 28,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2474.932,
+            "scannerDurationMs": 1245,
+            "processWallMs": 2590,
+            "processUserMs": 2220,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 220463104,
+            "nodeCpuUserMs": 43.333,
+            "nodeCpuSystemMs": 8.084,
+            "nodeMaxRssBytes": 98762752,
+            "rssDeltaBytes": 5554176,
+            "heapDeltaBytes": 1463400,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24,
+            "fixtureHashes": [
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2574.095,
+            "scannerDurationMs": 1329,
+            "processWallMs": 2700,
+            "processUserMs": 2230,
+            "processSystemMs": 480,
+            "processMaxRssBytes": 220594176,
+            "nodeCpuUserMs": 46.106,
+            "nodeCpuSystemMs": 16.782,
+            "nodeMaxRssBytes": 100712448,
+            "rssDeltaBytes": -23609344,
+            "heapDeltaBytes": 1463808,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24,
+            "fixtureHashes": [
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2590.445,
+            "scannerDurationMs": 1291,
+            "processWallMs": 2770,
+            "processUserMs": 2260,
+            "processSystemMs": 510,
+            "processMaxRssBytes": 220528640,
+            "nodeCpuUserMs": 43.331,
+            "nodeCpuSystemMs": 8.2,
+            "nodeMaxRssBytes": 99139584,
+            "rssDeltaBytes": 5537792,
+            "heapDeltaBytes": 1374184,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24,
+            "fixtureHashes": [
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2466.787,
+            "scannerDurationMs": 1227,
+            "processWallMs": 2570,
+            "processUserMs": 2210,
+            "processSystemMs": 450,
+            "processMaxRssBytes": 220495872,
+            "nodeCpuUserMs": 47.914,
+            "nodeCpuSystemMs": 8.177,
+            "nodeMaxRssBytes": 99057664,
+            "rssDeltaBytes": 5636096,
+            "heapDeltaBytes": 1377552,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24,
+            "fixtureHashes": [
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2480.961,
+            "scannerDurationMs": 1246,
+            "processWallMs": 2590,
+            "processUserMs": 2230,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 220348416,
+            "nodeCpuUserMs": 43.128,
+            "nodeCpuSystemMs": 7.347,
+            "nodeMaxRssBytes": 100515840,
+            "rssDeltaBytes": 5537792,
+            "heapDeltaBytes": 1464456,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24,
+            "fixtureHashes": [
+              "7a3d8a1d51a69536416bba06152daa09e1a574ddaf998f060841687ccf6f84fb"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2466.787,
+            "median": 2480.961,
+            "mean": 2517.444,
+            "p95": 2587.175,
+            "max": 2590.445
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1227,
+            "median": 1246,
+            "mean": 1267.6,
+            "p95": 1321.4,
+            "max": 1329
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 2570,
+            "median": 2590,
+            "mean": 2644,
+            "p95": 2756,
+            "max": 2770
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 2210,
+            "median": 2230,
+            "mean": 2230,
+            "p95": 2254,
+            "max": 2260
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 440,
+            "median": 450,
+            "mean": 464,
+            "p95": 504,
+            "max": 510
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 220348416,
+            "median": 220495872,
+            "mean": 220486041.6,
+            "p95": 220581068.8,
+            "max": 220594176
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 43.128,
+            "median": 43.333,
+            "mean": 44.762,
+            "p95": 47.552,
+            "max": 47.914
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 7.347,
+            "median": 8.177,
+            "mean": 9.718,
+            "p95": 15.066,
+            "max": 16.782
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 98762752,
+            "median": 99139584,
+            "mean": 99637657.6,
+            "p95": 100673126.4,
+            "max": 100712448
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": -23609344,
+            "median": 5537792,
+            "mean": -268697.6,
+            "p95": 5619712,
+            "max": 5636096
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": 1374184,
+            "median": 1463400,
+            "mean": 1428680,
+            "p95": 1464326.4,
+            "max": 1464456
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2480.793,
+            "scannerDurationMs": 1244,
+            "nodeCpuUserMs": 44.044,
+            "nodeCpuSystemMs": 8.175,
+            "nodeMaxRssBytes": 100270080,
+            "rssDeltaBytes": 5455872,
+            "heapDeltaBytes": 1461720,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2461.413,
+            "scannerDurationMs": 1235,
+            "nodeCpuUserMs": 4.681,
+            "nodeCpuSystemMs": 4.49,
+            "nodeMaxRssBytes": 100827136,
+            "rssDeltaBytes": 1458176,
+            "heapDeltaBytes": 1940016,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2432.037,
+            "scannerDurationMs": 1244,
+            "nodeCpuUserMs": 5.473,
+            "nodeCpuSystemMs": 5.002,
+            "nodeMaxRssBytes": 101531648,
+            "rssDeltaBytes": 688128,
+            "heapDeltaBytes": -992368,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2467.305,
+            "scannerDurationMs": 1242,
+            "nodeCpuUserMs": 14.81,
+            "nodeCpuSystemMs": 6.372,
+            "nodeMaxRssBytes": 102662144,
+            "rssDeltaBytes": -4751360,
+            "heapDeltaBytes": -1688512,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2387.174,
+            "scannerDurationMs": 1204,
+            "nodeCpuUserMs": 8.957,
+            "nodeCpuSystemMs": 4.542,
+            "nodeMaxRssBytes": 102662144,
+            "rssDeltaBytes": 65536,
+            "heapDeltaBytes": 225352,
+            "findings": 28,
+            "tp": 4,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 24
+          }
+        ],
+        "batch": {
+          "processWallMs": 12310,
+          "processUserMs": 10190,
+          "processSystemMs": 2120,
+          "processMaxRssBytes": 220495872,
+          "perRunUserMs": 2038,
+          "perRunSystemMs": 424
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2387.174,
+            "median": 2461.413,
+            "mean": 2445.744,
+            "p95": 2478.095,
+            "max": 2480.793
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1204,
+            "median": 1242,
+            "mean": 1233.8,
+            "p95": 1244,
+            "max": 1244
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 4.681,
+            "median": 8.957,
+            "mean": 15.593,
+            "p95": 38.197,
+            "max": 44.044
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 4.49,
+            "median": 5.002,
+            "mean": 5.716,
+            "p95": 7.814,
+            "max": 8.175
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100270080,
+            "median": 101531648,
+            "mean": 101590630.4,
+            "p95": 102662144,
+            "max": 102662144
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": -4751360,
+            "median": 688128,
+            "mean": 583270.4,
+            "p95": 4656332.8,
+            "max": 5455872
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -1688512,
+            "median": 225352,
+            "mean": 189241.6,
+            "p95": 1844356.8,
+            "max": 1940016
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 2480.961,
+        "scanWallMedianWarmMs": 2461.413,
+        "scanWallDeltaMs": -19.548,
+        "scanWallDeltaPct": -0.79
+      }
+    },
+    {
+      "id": "semgrep-owned-rules",
+      "label": "Semgrep 1.189.0 (13 Codrevia-owned rules x 26 fixtures)",
+      "engine": "semgrep",
+      "expectedVersion": "1.189.0",
+      "fixtureHashes": [
+        "620cc52929c8b85df053dcee9d9516f64e505609866cb4a95f2f71387e5ad32f"
+      ],
+      "fixtureFiles": 26,
+      "expected": 14,
+      "findings": 14,
+      "cold": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2445.086,
+            "scannerDurationMs": 1307,
+            "processWallMs": 2570,
+            "processUserMs": 1940,
+            "processSystemMs": 510,
+            "processMaxRssBytes": 205848576,
+            "nodeCpuUserMs": 42.705,
+            "nodeCpuSystemMs": 12.617,
+            "nodeMaxRssBytes": 100532224,
+            "rssDeltaBytes": 5586944,
+            "heapDeltaBytes": 689544,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "620cc52929c8b85df053dcee9d9516f64e505609866cb4a95f2f71387e5ad32f"
+            ]
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2111.522,
+            "scannerDurationMs": 1285,
+            "processWallMs": 2220,
+            "processUserMs": 1930,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 204292096,
+            "nodeCpuUserMs": 44.184,
+            "nodeCpuSystemMs": 13.933,
+            "nodeMaxRssBytes": 101482496,
+            "rssDeltaBytes": 5832704,
+            "heapDeltaBytes": 596720,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "620cc52929c8b85df053dcee9d9516f64e505609866cb4a95f2f71387e5ad32f"
+            ]
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2233.143,
+            "scannerDurationMs": 1412,
+            "processWallMs": 2340,
+            "processUserMs": 1940,
+            "processSystemMs": 470,
+            "processMaxRssBytes": 205209600,
+            "nodeCpuUserMs": 42.966,
+            "nodeCpuSystemMs": 12.606,
+            "nodeMaxRssBytes": 100892672,
+            "rssDeltaBytes": 5881856,
+            "heapDeltaBytes": 691440,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "620cc52929c8b85df053dcee9d9516f64e505609866cb4a95f2f71387e5ad32f"
+            ]
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2138.886,
+            "scannerDurationMs": 1273,
+            "processWallMs": 2250,
+            "processUserMs": 1950,
+            "processSystemMs": 440,
+            "processMaxRssBytes": 205045760,
+            "nodeCpuUserMs": 43.679,
+            "nodeCpuSystemMs": 13.976,
+            "nodeMaxRssBytes": 101269504,
+            "rssDeltaBytes": 5603328,
+            "heapDeltaBytes": 696920,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "620cc52929c8b85df053dcee9d9516f64e505609866cb4a95f2f71387e5ad32f"
+            ]
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2115.086,
+            "scannerDurationMs": 1298,
+            "processWallMs": 2220,
+            "processUserMs": 1940,
+            "processSystemMs": 430,
+            "processMaxRssBytes": 203227136,
+            "nodeCpuUserMs": 41.794,
+            "nodeCpuSystemMs": 11.85,
+            "nodeMaxRssBytes": 100335616,
+            "rssDeltaBytes": 5783552,
+            "heapDeltaBytes": 696736,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0,
+            "fixtureHashes": [
+              "620cc52929c8b85df053dcee9d9516f64e505609866cb4a95f2f71387e5ad32f"
+            ]
+          }
+        ],
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2111.522,
+            "median": 2138.886,
+            "mean": 2208.745,
+            "p95": 2402.697,
+            "max": 2445.086
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1273,
+            "median": 1298,
+            "mean": 1315,
+            "p95": 1391,
+            "max": 1412
+          },
+          "processWallMs": {
+            "n": 5,
+            "min": 2220,
+            "median": 2250,
+            "mean": 2320,
+            "p95": 2524,
+            "max": 2570
+          },
+          "processUserMs": {
+            "n": 5,
+            "min": 1930,
+            "median": 1940,
+            "mean": 1940,
+            "p95": 1948,
+            "max": 1950
+          },
+          "processSystemMs": {
+            "n": 5,
+            "min": 430,
+            "median": 440,
+            "mean": 458,
+            "p95": 502,
+            "max": 510
+          },
+          "processMaxRssBytes": {
+            "n": 5,
+            "min": 203227136,
+            "median": 205045760,
+            "mean": 204724633.6,
+            "p95": 205720780.8,
+            "max": 205848576
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 41.794,
+            "median": 42.966,
+            "mean": 43.066,
+            "p95": 44.083,
+            "max": 44.184
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 11.85,
+            "median": 12.617,
+            "mean": 12.996,
+            "p95": 13.967,
+            "max": 13.976
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 100335616,
+            "median": 100892672,
+            "mean": 100902502.4,
+            "p95": 101439897.6,
+            "max": 101482496
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": 5586944,
+            "median": 5783552,
+            "mean": 5737676.8,
+            "p95": 5872025.6,
+            "max": 5881856
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": 596720,
+            "median": 691440,
+            "mean": 674272,
+            "p95": 696883.2,
+            "max": 696920
+          }
+        }
+      },
+      "warm": {
+        "runs": [
+          {
+            "index": 0,
+            "ok": true,
+            "scanWallMs": 2165.859,
+            "scannerDurationMs": 1345,
+            "nodeCpuUserMs": 43.05,
+            "nodeCpuSystemMs": 12.335,
+            "nodeMaxRssBytes": 101367808,
+            "rssDeltaBytes": 5963776,
+            "heapDeltaBytes": 688632,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 1,
+            "ok": true,
+            "scanWallMs": 2167.044,
+            "scannerDurationMs": 1384,
+            "nodeCpuUserMs": 4.462,
+            "nodeCpuSystemMs": 9.198,
+            "nodeMaxRssBytes": 101367808,
+            "rssDeltaBytes": 278528,
+            "heapDeltaBytes": 1428816,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 2,
+            "ok": true,
+            "scanWallMs": 2192.588,
+            "scannerDurationMs": 1333,
+            "nodeCpuUserMs": 4.112,
+            "nodeCpuSystemMs": 9.413,
+            "nodeMaxRssBytes": 102072320,
+            "rssDeltaBytes": 1261568,
+            "heapDeltaBytes": 1322192,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 3,
+            "ok": true,
+            "scanWallMs": 2154.682,
+            "scannerDurationMs": 1356,
+            "nodeCpuUserMs": 4.266,
+            "nodeCpuSystemMs": 9.254,
+            "nodeMaxRssBytes": 102268928,
+            "rssDeltaBytes": 180224,
+            "heapDeltaBytes": -2832880,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          },
+          {
+            "index": 4,
+            "ok": true,
+            "scanWallMs": 2085.876,
+            "scannerDurationMs": 1284,
+            "nodeCpuUserMs": 17.561,
+            "nodeCpuSystemMs": 10.82,
+            "nodeMaxRssBytes": 102416384,
+            "rssDeltaBytes": -5570560,
+            "heapDeltaBytes": 236288,
+            "findings": 14,
+            "tp": 14,
+            "fp": 0,
+            "fn": 0,
+            "advisory": 0
+          }
+        ],
+        "batch": {
+          "processWallMs": 10850,
+          "processUserMs": 8840,
+          "processSystemMs": 2180,
+          "processMaxRssBytes": 208453632,
+          "perRunUserMs": 1768,
+          "perRunSystemMs": 436
+        },
+        "summary": {
+          "scanWallMs": {
+            "n": 5,
+            "min": 2085.876,
+            "median": 2165.859,
+            "mean": 2153.21,
+            "p95": 2187.479,
+            "max": 2192.588
+          },
+          "scannerDurationMs": {
+            "n": 5,
+            "min": 1284,
+            "median": 1345,
+            "mean": 1340.4,
+            "p95": 1378.4,
+            "max": 1384
+          },
+          "nodeCpuUserMs": {
+            "n": 5,
+            "min": 4.112,
+            "median": 4.462,
+            "mean": 14.69,
+            "p95": 37.952,
+            "max": 43.05
+          },
+          "nodeCpuSystemMs": {
+            "n": 5,
+            "min": 9.198,
+            "median": 9.413,
+            "mean": 10.204,
+            "p95": 12.032,
+            "max": 12.335
+          },
+          "nodeMaxRssBytes": {
+            "n": 5,
+            "min": 101367808,
+            "median": 102072320,
+            "mean": 101898649.6,
+            "p95": 102386892.8,
+            "max": 102416384
+          },
+          "rssDeltaBytes": {
+            "n": 5,
+            "min": -5570560,
+            "median": 278528,
+            "mean": 422707.2,
+            "p95": 5023334.4,
+            "max": 5963776
+          },
+          "heapDeltaBytes": {
+            "n": 5,
+            "min": -2832880,
+            "median": 688632,
+            "mean": 168609.6,
+            "p95": 1407491.2,
+            "max": 1428816
+          }
+        }
+      },
+      "comparison": {
+        "scanWallMedianColdMs": 2138.886,
+        "scanWallMedianWarmMs": 2165.859,
+        "scanWallDeltaMs": 26.973,
+        "scanWallDeltaPct": 1.26
+      }
+    }
+  ],
+  "checks": {
+    "allRunsOk": true,
+    "runsPerConfig": 5,
+    "configs": 8
+  }
+}

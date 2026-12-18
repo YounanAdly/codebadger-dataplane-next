@@ -112,7 +112,7 @@ export async function runSemgrep(options: SemgrepOptions): Promise<ScannerResult
       warnings: [],
     };
   }
-  if (!parsed && result.exitCode !== 0) {
+  if (!parsed) {
     return {
       tool: "semgrep",
       status: "failed",
@@ -121,7 +121,7 @@ export async function runSemgrep(options: SemgrepOptions): Promise<ScannerResult
       durationMs: result.durationMs,
       invocation: result.invocation,
       findings: [],
-      error: `semgrep exited with ${result.exitCode} and returned no JSON: ${result.stderr.slice(0, 300)}`,
+      error: `semgrep returned no parseable JSON (exit ${result.exitCode})${result.stderr ? `: ${result.stderr.slice(0, 300)}` : ""}`,
       warnings: [],
     };
   }
@@ -147,26 +147,34 @@ export async function runSemgrep(options: SemgrepOptions): Promise<ScannerResult
       description: String(item?.extra?.message ?? item?.check_id ?? ""),
       remediation: typeof metadata?.fix === "string" ? metadata.fix : null,
       references: Array.isArray(metadata?.references) ? metadata.references.map(String) : [],
-      raw: { check_id: item?.check_id ?? null, severity: item?.extra?.severity ?? null },
+      raw: { check_id: checkId, severity: item?.extra?.severity ?? null },
     });
     if (finding) findings.push(finding);
   }
 
   const warnings: string[] = [];
   if (realErrors.length > 0) warnings.push(`semgrep reported ${realErrors.length} analysis error(s); coverage is incomplete`);
+  const failed = realErrors.length > 0 || (result.exitCode === 1 && findings.length === 0);
   if (result.exitCode === 1 && findings.length === 0) {
     warnings.push("semgrep exited with 1 but produced no findings; treat the run as incomplete");
+  }
+  let error: string | null = null;
+  if (realErrors.length > 0) {
+    const first = realErrors[0] as any;
+    error = `semgrep reported ${realErrors.length} analysis error(s): ${String(first?.message ?? first?.type ?? "analysis error").slice(0, 200)}`;
+  } else if (result.exitCode === 1 && findings.length === 0) {
+    error = "semgrep exited with 1 but produced no findings";
   }
 
   return {
     tool: "semgrep",
-    status: findings.length > 0 ? "ok" : `no-findings`,
+    status: failed ? "failed" : findings.length > 0 ? "ok" : "no-findings",
     version: options.version,
     exitCode: result.exitCode,
     durationMs: result.durationMs,
     invocation: result.invocation,
     findings,
-    error: warnings.length > 0 ? warnings[0] : null,
+    error,
     warnings,
   };
 }

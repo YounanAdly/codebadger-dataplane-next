@@ -7,9 +7,22 @@
  * assessment and CLI runs all speak the same language.
  */
 
+import type { LicenseClassification } from "./license-policy.ts";
+
 export type ScanProfile = "light" | "standard" | "deep" | "hybrid" | "deep-hybrid";
 
-export type ToolId = "semgrep" | "trivy" | "gitleaks" | "osv-scanner";
+export type EngineId =
+  | "semgrep"
+  | "trivy"
+  | "gitleaks"
+  | "osv-scanner"
+  | "bandit"
+  | "gosec"
+  | "eslint-plugin-security"
+  | "checkov";
+
+/** Back-compatible alias used by the existing four-tool pipeline. */
+export type ToolId = EngineId;
 
 export type ScannerRunStatus =
   | "ok"
@@ -29,6 +42,38 @@ export interface ToolProvenance {
   toolRuleId: string | null;
   /** Raw scanner payload for one finding (never contains secret values). */
   raw?: Record<string, unknown> | null;
+}
+
+export interface FindingPackage {
+  name: string;
+  version: string | null;
+  fixedVersion: string | null;
+  ecosystem?: string | null;
+  purl?: string | null;
+}
+
+export interface FindingPackageIdentity {
+  ecosystem: string | null;
+  name: string;
+  version: string | null;
+  purl?: string | null;
+}
+
+export interface FindingSourceProvenance {
+  contentId: string;
+  license: string;
+  classification: LicenseClassification;
+  sourceUrl: string | null;
+}
+
+export interface FindingKevStatus {
+  listed: boolean;
+  source: string;
+  catalogVersion: string;
+  dateAdded?: string | null;
+  vendorProject?: string | null;
+  product?: string | null;
+  knownRansomwareCampaignUse?: string | null;
 }
 
 export interface NormalizedFinding {
@@ -53,8 +98,35 @@ export interface NormalizedFinding {
   remediation: string | null;
   references: string[];
   validation: EvidenceConfidence;
+  // ── Schema v2 additive fields (all optional; existing v1 fields unchanged) ──
+  schemaVersion?: 1 | 2;
+  /** Engine identity/version (also present in provenance). */
+  engineId?: EngineId | string | null;
+  engineVersion?: string | null;
+  /** Scanner's original rule id/severity/confidence before normalization. */
+  originalRuleId?: string | null;
+  originalSeverity?: string | null;
+  originalConfidence?: string | null;
+  /** Taxonomy mappings (only populated from reliable metadata). */
+  owasp?: string[];
+  capec?: string[];
+  attack?: string[];
+  /** Advisory aliases. */
+  ghsa?: string[];
+  /** Affected version ranges as reported by the scanner. */
+  affectedRanges?: string[];
+  detectionMethod?: string | null;
+  /** Licence/source provenance for the engine or rule that produced this finding. */
+  sourceProvenance?: FindingSourceProvenance | null;
   /** Dependency findings only. */
-  package?: { name: string; version: string | null; fixedVersion: string | null } | null;
+  package?: FindingPackage | null;
+  packageIdentity?: FindingPackageIdentity | null;
+  /** Stable key used by cross-tool correlation for this weakness. */
+  correlationKey?: string | null;
+  /** Safe reference to the evidence location instead of copied source. */
+  evidenceRef?: { file: string; line: number; endLine?: number } | null;
+  /** CISA KEV enrichment: membership only, never proof of exploitability. */
+  kev?: FindingKevStatus | null;
 }
 
 export interface ScannerResult {
@@ -70,21 +142,61 @@ export interface ScannerResult {
   warnings: string[];
 }
 
+export type EngineNetworkRequirement = "none" | "database-update" | "rules-download";
+export type EngineTelemetry = "none" | "opt-in" | "unknown";
+export type EngineOutputFormat = "json" | "eslint-json" | "sarif";
+export type EngineFailureBehavior = "partial-result" | "skip" | "fail-run";
+export type EngineDefaultEnablement = "profile" | "opt-in" | "disabled";
+export type EngineResourceExpectation = "low" | "medium" | "high";
+
 export interface ToolDescriptor {
   id: ToolId;
   displayName: string;
+  /** Engine code licence expression (spdx or upstream description). */
   license: string;
   homepage: string;
+  /** Licence classification of the engine code itself. */
+  licenseClassification: LicenseClassification;
+  /** Licence classification of the executable rules shipped inside the engine. */
+  rulesLicenseClassification: LicenseClassification;
+  licenseObligations: string[];
+  vendor: string;
   /** Vulnerability classes the tool covers. */
   categories: string[];
-  /** Languages the tool can analyse (empty = project-wide). */
+  /** Languages the tool can analyse (empty = project-wide / language-agnostic). */
   languages: string[];
+  frameworks: string[];
+  /** Project types the engine is relevant to (e.g. python, go, javascript-typescript, iac). */
+  projectTypes: string[];
+  /** Binary/executable name expected in the Codrevia tool cache or PATH. */
+  requiredExecutable: string;
+  /** Version probe arguments shared by `tools list`, `doctor` and scans. */
+  versionArgs: string[];
+  minVersion: string | null;
+  pinnedVersion: string | null;
+  installSource: string;
+  installInstructions: string;
+  osCompatibility: string[];
+  cpuExpectation: EngineResourceExpectation;
+  memoryExpectation: EngineResourceExpectation;
+  defaultTimeoutMs: number;
+  networkRequirement: EngineNetworkRequirement;
   /** True when the tool can run with no network access. */
   offlineCapable: boolean;
   /** True when the tool needs a local vulnerability database. */
   requiresDatabase: boolean;
-  /** Profiles that include this tool. */
+  telemetry: EngineTelemetry;
+  outputFormat: EngineOutputFormat;
+  normalizationAdapter: string;
+  engineConfig: Record<string, unknown>;
+  /** Profiles that include this tool by default (existing profile semantics). */
   profiles: ScanProfile[];
+  defaultEnablement: EngineDefaultEnablement;
+  failureBehavior: EngineFailureBehavior;
+  skipBehavior: string;
+  commercialEligibility: "eligible" | "requires-review" | "not-eligible";
+  /** Actions a user must take before this engine may run (e.g. licence acceptance). */
+  requiredUserActions: string[];
   /** Permission check before running: the scanner must never execute project code. */
   executesProjectCode: boolean;
 }
@@ -125,6 +237,93 @@ export interface ScanFingerprint {
   ruleCatalog: string;
   toolVersions: Record<string, string | null>;
   configHash: string;
+  /** Content-addressed working-tree snapshot (includes modified/untracked/deleted state). */
+  snapshotId?: string | null;
+  /** Metadata revisions of local vulnerability databases, when present. */
+  databaseRevisions?: Record<string, string | null>;
+  /** AI prompt/context methodology version recorded for cache compatibility. */
+  aiPromptVersion?: string | null;
+}
+
+export type CoverageStatus =
+  | "discovered"
+  | "indexed"
+  | "selected"
+  | "analyzed"
+  | "excluded"
+  | "unsupported"
+  | "deferred"
+  | "failed"
+  | "not-applicable";
+
+export type CoverageReasonCode = string;
+
+export interface CoverageStatusRecord {
+  status: CoverageStatus;
+  reason: CoverageReasonCode;
+}
+
+export interface CoverageFileEligibility {
+  native: boolean;
+  ai: boolean;
+  engineIds: Record<string, boolean>;
+}
+
+export interface CoverageFileRecord {
+  /** Relative path inside the scan target; directories end with "/". */
+  path: string;
+  kind: "file" | "directory";
+  sha256: string | null;
+  bytes: number;
+  language: string;
+  ecosystem: string | null;
+  category: string;
+  eligible: CoverageFileEligibility;
+  status: {
+    native: CoverageStatusRecord;
+    ai: CoverageStatusRecord;
+    engines: Record<string, CoverageStatusRecord>;
+  };
+  statusReason?: string;
+  /** When statusReason is excluded-dir, the directory record that excludes this file. */
+  excludedDirectory?: string;
+}
+
+export interface CoverageLayerSummary {
+  layer: string;
+  eligible: number;
+  analyzed: number;
+  selected: number;
+  deferred: number;
+  failed: number;
+  excluded: number;
+  unsupported: number;
+  notApplicable: number;
+  discovered: number;
+  coveragePercent: number;
+}
+
+export interface ScanCoverageManifest {
+  schema: "codrevia.scan-coverage.v1";
+  targetDir: string;
+  generatedAt: string;
+  snapshotId: string | null;
+  files: CoverageFileRecord[];
+  totals: {
+    discovered: number;
+    files: number;
+    directories: number;
+    excluded: number;
+    truncated: boolean;
+  };
+  layers: {
+    native: CoverageLayerSummary;
+    ai: CoverageLayerSummary;
+    engines: Record<string, CoverageLayerSummary>;
+  };
+  /** Eligible AI files not yet processed because a continuation budget stopped the run. */
+  pendingFiles?: Array<{ file: string; reason: string }>;
+  limitations: string[];
 }
 
 export interface ScanRunSummary {
@@ -146,4 +345,18 @@ export interface ScanRunSummary {
   limitations: string[];
   /** Where the durable local journal lives (null when disabled). */
   journalPath: string | null;
+  /** Unified per-layer file coverage manifest (metadata only; no source code). */
+  coverage?: ScanCoverageManifest;
+  /** Additive intelligence enrichment metadata (e.g. CISA KEV cache state). */
+  intelligence?: {
+    kev?: {
+      status: "not-loaded" | "loaded" | "discovered" | "error";
+      source: string;
+      catalogVersion: string | null;
+      releasedAt: string | null;
+      matchedFindings: number;
+      cachePath: string | null;
+      error: string | null;
+    };
+  };
 }

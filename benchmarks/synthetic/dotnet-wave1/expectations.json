@@ -1,0 +1,89 @@
+{
+  "schema": "codrevia.dotnet-wave1-expectations.v1",
+  "description": "Synthetic .NET/ASP.NET Wave 1 coverage expectations. No customer source or secrets.",
+  "vulnerabilities": [
+    {
+      "id": "jwt-validation-disabled",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 8,
+      "cwe": "CWE-347",
+      "severity": "critical",
+      "nativeRule": "sec-auth-dotnet-jwt-validation-disabled",
+      "semgrepRule": "codrevia-csharp-jwt-validation-disabled"
+    },
+    {
+      "id": "jwt-read-token-unvalidated",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 15,
+      "cwe": "CWE-347",
+      "severity": "critical",
+      "nativeRule": "sec-auth-dotnet-readjwttoken-unvalidated",
+      "semgrepRule": "codrevia-csharp-jwt-read-token"
+    },
+    {
+      "id": "tenant-id-from-request",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 11,
+      "cwe": "CWE-639",
+      "severity": "high",
+      "nativeRule": "sec-authz-dotnet-client-supplied-tenant-id",
+      "semgrepRule": "codrevia-csharp-client-supplied-tenant-id"
+    },
+    {
+      "id": "raw-sql-interpolation",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 20,
+      "cwe": "CWE-89",
+      "severity": "critical",
+      "nativeRule": "sec-sqli-dotnet-raw",
+      "semgrepRule": "codrevia-csharp-sql-raw-interpolation"
+    },
+    {
+      "id": "anonymous-destructive-action",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 25,
+      "cwe": "CWE-862",
+      "severity": "critical",
+      "nativeRule": "sec-authz-permit-all-sensitive",
+      "semgrepRule": null
+    },
+    {
+      "id": "httpclient-request-ssrf",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 11,
+      "cwe": "CWE-918",
+      "severity": "high",
+      "nativeRule": "sec-ssrf-dotnet-httpclient",
+      "semgrepRule": "codrevia-csharp-httpclient-request-url"
+    },
+    {
+      "id": "file-path-traversal",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 17,
+      "cwe": "CWE-22",
+      "severity": "high",
+      "nativeRule": "sec-path-traversal-dotnet-request-file",
+      "semgrepRule": "codrevia-csharp-path-traversal-request-file"
+    },
+    {
+      "id": "process-shell-injection",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 23,
+      "cwe": "CWE-78",
+      "severity": "critical",
+      "nativeRule": "sec-injection-dotnet-process-shell",
+      "semgrepRule": "codrevia-csharp-command-injection-process-start"
+    },
+    {
+      "id": "tls-validation-bypass",
+      "file": "vulnerable/Security/HttpClientConfig.cs",
+      "line": 6,
+      "cwe": "CWE-295",
+      "severity": "critical",
+      "nativeRule": "sec-tls-dotnet-php-disabled",
+      "semgrepRule": null
+    }
+  ],
+  "secureRoot": "secure",
+  "vulnerableRoot": "vulnerable"
+}

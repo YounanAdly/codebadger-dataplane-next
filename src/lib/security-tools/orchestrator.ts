@@ -28,24 +28,29 @@ import type {
   ToolId,
 } from "./types.ts";
 import { discoverTool, trivyDatabasePresent } from "./tool-discovery.ts";
-import { TOOL_DESCRIPTORS, descriptorFor, profileRequestsAi, runsHistoryScan, toolsForProfile } from "./registry.ts";
+import { TOOL_DESCRIPTORS, TOOL_VERSION_PROBES, runsHistoryScan } from "./registry.ts";
+import { resolveEnginesForScan } from "./scan-planner.ts";
 import { runSemgrep } from "./adapters/semgrep.ts";
 import { runTrivy } from "./adapters/trivy.ts";
 import { runGitleaks } from "./adapters/gitleaks.ts";
 import { runOsvScanner } from "./adapters/osv-scanner.ts";
+import { runBandit } from "./adapters/bandit.ts";
+import { runGosec } from "./adapters/gosec.ts";
+import { runEslintPluginSecurity } from "./adapters/eslint-plugin-security.ts";
+import { runCheckov } from "./adapters/checkov.ts";
+import { defaultKevCachePath, enrichFindingsWithKev, readKevCatalog } from "./kev-enrichment.ts";
 import { correlateFindings } from "./finding-correlator.ts";
 import { mapWithConcurrency, planConcurrency, snapshotResources } from "./resource-manager.ts";
 import { LocalJournal, readJournal, checkResumeCompatibility, type StageArchitecture } from "./local-journal.ts";
-import type { AiTransport } from "./ai-analysis.ts";
+import { AI_PROMPT_VERSION, type AiTransport, type AiAnalysisResult } from "./ai-analysis.ts";
 import { runProcess } from "./process-runner.ts";
 import { buildFinding } from "./normalize.ts";
+import { computeWorkspaceSnapshot, databaseRevisionFingerprint } from "./scan-snapshot.ts";
+import { buildScanCoverageManifest, applyCoverageOutcome } from "./coverage.ts";
+import { buildRepositoryContextIndex } from "./ai-context.ts";
+import { atomicWriteJson } from "./sync-receipt.ts";
 
-const VERSION_PROBES: Record<ToolId, string[]> = {
-  semgrep: ["--version"],
-  trivy: ["--version"],
-  gitleaks: ["version"],
-  "osv-scanner": ["--version"],
-};
+const VERSION_PROBES: Record<ToolId, string[]> = TOOL_VERSION_PROBES;
 
 export interface ScanOptions {
   targetDir: string;
@@ -62,7 +67,13 @@ export interface ScanOptions {
   semgrepRules?: string | null;
   /** Scan git history for secrets (deep profiles do this by default). */
   history?: boolean;
+  /** Explicit engine selection (`auto`, `none` or a comma list). Omitted keeps profile defaults. */
+  engines?: string | string[] | null;
+  /** Optional local CISA KEV catalog cache; defaults to <toolRoot>/.codrevia-tools/cache/kev. Never downloaded here. */
+  kevCatalogPath?: string | null;
   timeoutMs?: number;
+  /** Cooperative cancellation signal forwarded to external scanner processes. */
+  signal?: AbortSignal;
   concurrency?: number;
   /** Project root used to find `.codrevia-tools/bin` (defaults to cwd). */
   toolRoot?: string;
@@ -74,11 +85,37 @@ export interface ScanOptions {
    * Omitted = the local provider transport.
    */
   aiTransport?: AiTransport;
+  /** AI continuation budgets: batches per cycle, cycles, requests, time, tokens. */
+  aiMaxBatches?: number;
+  aiMaxCycles?: number;
+  aiMaxRequests?: number;
+  aiMaxDurationMs?: number;
+  aiMaxTokens?: number;
+  /** Explicitly let the operator defer remaining eligible files at a budget stop. */
+  aiDeferRemaining?: boolean;
   onProgress?: (event: { batchId: string; status: string; message?: string }) => void;
 }
 
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
+}
+
+function versionParts(version: string): [number, number, number] | null {
+  const match = version.match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/** True when the installed version is explicitly below the descriptor minimum. */
+function belowMinimumVersion(version: string | null, minVersion: string | null | undefined): boolean {
+  if (!version || !minVersion) return false;
+  const actual = versionParts(version);
+  const minimum = versionParts(minVersion);
+  if (!actual || !minimum) return false;
+  for (let index = 0; index < 3; index++) {
+    if (actual[index] !== minimum[index]) return actual[index] < minimum[index];
+  }
+  return false;
 }
 
 async function gitCommit(targetDir: string): Promise<string | null> {
@@ -137,19 +174,25 @@ function nativeToNormalized(targetDir: string, nativeFindings: any[]): Normalize
   return out;
 }
 
-async function runNativeBatch(targetDir: string, toolRoot: string): Promise<{ findings: NormalizedFinding[]; warnings: string[]; error: string | null; scannedFiles: number; nativeChecks: number }> {
+async function runNativeBatch(targetDir: string, toolRoot: string): Promise<{ findings: NormalizedFinding[]; warnings: string[]; error: string | null; scannedFiles: number; nativeChecks: number; skippedFiles: Array<{ file: string; reason: string }> }> {
   const { assessRepository } = await import("../reviewer-core/repo-assessment.ts");
   const report = assessRepository({ targetDir, codreviaRoot: toolRoot, probeExternalScanners: false });
   const findings = nativeToNormalized(targetDir, (report as any).findings ?? []);
   const warnings: string[] = [];
   const skipped = (report as any)?.inventory?.skippedFiles;
   if (Array.isArray(skipped) && skipped.length > 0) warnings.push(`${skipped.length} file(s) skipped by the native engine (generated/binary/oversized)`);
+  const skippedFiles = Array.isArray(skipped)
+    ? skipped
+        .filter((entry: any) => entry && typeof entry.path === "string" && !entry.path.endsWith("/"))
+        .map((entry: any) => ({ file: String(entry.path), reason: String(entry.reason ?? "skipped") }))
+    : [];
   return {
     findings,
     warnings,
     error: null,
     scannedFiles: Number((report as any)?.inventory?.scannedFiles ?? 0),
     nativeChecks: Number((report as any)?.ruleBundle?.deterministicRulesActive ?? 0),
+    skippedFiles,
   };
 }
 
@@ -169,9 +212,21 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   const startedAt = new Date().toISOString();
   const limitations: string[] = [];
   const commitSha = await gitCommit(targetDir);
-  if (!commitSha) limitations.push("no git commit detected; resume is limited to the rule/tool fingerprint");
+  if (!commitSha) limitations.push("no git commit detected; resume is limited to the rule/tool and snapshot fingerprint");
+  const workspaceSnapshot = computeWorkspaceSnapshot(targetDir);
+  if (workspaceSnapshot.truncated) limitations.push("workspace snapshot reached its file-safety cap; resume may not detect every change");
+  if (!workspaceSnapshot.gitStatusIncluded) limitations.push("git status could not be read; snapshot covers filesystem files only");
+  const databaseRevisions = databaseRevisionFingerprint(toolRoot);
 
-  const toolIds = toolsForProfile(profile);
+  const selection = resolveEnginesForScan({ targetDir, profile, engines: options.engines ?? null });
+  const toolIds = selection.engines;
+  if (selection.selectionMode === "auto") {
+    limitations.push(`engine selection: auto → ${toolIds.join(", ") || "none"}`);
+  } else if (selection.selectionMode === "explicit") {
+    limitations.push(`engine selection: explicit → ${toolIds.join(", ") || "none"}`);
+  } else if (selection.selectionMode === "none") {
+    limitations.push("engine selection: none → external scanners disabled for this run");
+  }
   const discoveries = await Promise.all(
     TOOL_DESCRIPTORS.filter((descriptor) => toolIds.includes(descriptor.id)).map((descriptor) =>
       discoverTool(descriptor, VERSION_PROBES[descriptor.id], { rootDir: toolRoot }),
@@ -180,14 +235,34 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   const toolVersions: Record<string, string | null> = {};
   for (const descriptor of TOOL_DESCRIPTORS) toolVersions[descriptor.id] = null;
   for (const discovered of discoveries) toolVersions[discovered.descriptor.id] = discovered.version;
+  for (const discovered of discoveries) {
+    const pin = discovered.descriptor.pinnedVersion;
+    const actual = discovered.version;
+    if (pin && actual && actual !== pin) {
+      limitations.push(`${discovered.descriptor.id} actual version ${actual} differs from registry pin ${pin} (selected ${discovered.path}; pin unchanged, not silently repinned)`);
+    } else if (pin && !actual && discovered.path) {
+      limitations.push(`${discovered.descriptor.id} version could not be probed for ${discovered.path}; registry pin ${pin}`);
+    }
+  }
 
   const fingerprint: ScanFingerprint = {
     commitSha,
     profile,
     ruleCatalog: await ruleCatalogFingerprint(),
     toolVersions,
-    configHash: sha256(JSON.stringify({ profile, offline, ai: aiRequested, semgrepRules: options.semgrepRules ?? null })).slice(0, 32),
+    configHash: sha256(JSON.stringify({ profile, offline, ai: aiRequested, semgrepRules: options.semgrepRules ?? null, engines: options.engines ?? null })).slice(0, 32),
+    snapshotId: workspaceSnapshot.snapshotId,
+    databaseRevisions,
+    aiPromptVersion: AI_PROMPT_VERSION,
   };
+  const coverageManifest = buildScanCoverageManifest({
+    targetDir,
+    selectedEngines: toolIds,
+    aiRequested,
+    aiConsent: !!options.aiConsent,
+    skipNative: !!options.skipNative,
+  });
+  coverageManifest.snapshotId = workspaceSnapshot.snapshotId;
 
   // ── Resume ────────────────────────────────────────────────────────────────
   let resumedBatches = new Set<string>();
@@ -195,12 +270,13 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   let resumedStageIds = new Set<string>();
   let baselineAiFindings: NormalizedFinding[] = [];
   let resumedArchitecture: StageArchitecture | null = null;
+  let aiResult: AiAnalysisResult | null = null;
   let journal: LocalJournal;
   if (options.resume) {
     if (!options.runId) throw new Error("resume needs an explicit --run-id");
     const loaded = readJournal(options.runId, options.journalRoot);
     if (!loaded) throw new Error(`no local journal found for run ${options.runId}`);
-    const compatibility = checkResumeCompatibility(loaded, fingerprint);
+    const compatibility = checkResumeCompatibility(loaded, fingerprint, { allowSnapshotDrift: true });
     if (!compatibility.compatible) {
       throw new Error(`cannot resume run ${options.runId}: ${compatibility.reasons.join("; ")}`);
     }
@@ -212,49 +288,69 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     // Stage-level resume (new architecture).
     const stages = loaded.stages ?? {};
     const completedStages = Object.values(stages).filter((stage) => stage.status === "completed");
-    resumedStageIds = new Set(completedStages.map((stage) => stage.id));
-    baselineAiFindings = completedStages.flatMap((stage) => stage.findings ?? []);
+    const currentIndex = buildRepositoryContextIndex(targetDir);
+    const currentHashes = new Map(currentIndex.files.map((file) => [file.path, file.sha256]));
+    const reusableStages = completedStages.filter((stage) => {
+      if (!compatibility.snapshotChanged) return true;
+      if (!stage.promptVersion || stage.promptVersion !== AI_PROMPT_VERSION) return false;
+      // Architecture depends on the repository map; changed files invalidate it.
+      if (stage.id === "ai:architecture") return false;
+      // Reconciliation and investigation depend on cross-file findings/inputs.
+      if (stage.type !== "module" && stage.type !== "investigation") return false;
+      if (!stage.fileHashes || Object.keys(stage.fileHashes).length !== stage.files.length) return false;
+      return stage.files.every((file) => currentHashes.has(file) && currentHashes.get(file) === stage.fileHashes?.[file]);
+    });
+    if (compatibility.snapshotChanged) {
+      // Whole-tree scanner batches cover all files and must rerun on content drift.
+      resumedBatches = new Set([...resumedBatches].filter((id) => !/^(?:native|external|correlation):/.test(id)));
+      limitations.push("workspace snapshot changed: completed whole-tree scanner batches will rerun; unchanged AI module stages are reused by file hash");
+    }
+    resumedStageIds = new Set(reusableStages.map((stage) => stage.id));
+    baselineAiFindings = reusableStages.flatMap((stage) => stage.findings ?? []);
     // Architecture is a dependency of every module stage. Restore the saved
     // structured context so resumed modules see the original view.
     const architectureStage = stages["ai:architecture"];
-    if (architectureStage?.status === "completed") {
+    if (resumedStageIds.has("ai:architecture") && architectureStage?.status === "completed") {
       resumedArchitecture = architectureStage.architecture ?? null;
     }
     // Legacy recovery: merge completed stage ids from ai-transmission.json so
-    // that stages completed by an older run are never re-executed, even when
-    // some newer stage records already exist.
-    try {
-      const transmissionPath = join(loaded.path, "ai-transmission.json");
-      if (existsSync(transmissionPath)) {
-        const transmission = JSON.parse(readFileSync(transmissionPath, "utf8"));
-        const legacyStages = Array.isArray(transmission?.stages) ? transmission.stages : [];
-        const legacyCompleted = legacyStages.filter((stage: any) => stage?.status === "completed" && typeof stage?.id === "string");
-        for (const stage of legacyCompleted) {
-          resumedStageIds.add(stage.id);
-        }
-        // Preserve the original AI findings as an immutable baseline when no
-        // stage records exist yet, or when the legacy baseline is larger.
-        const aiBatchFindings = loaded.findingsByBatch["ai:review"] ?? [];
-        if (Object.keys(stages).length === 0 || baselineAiFindings.length < aiBatchFindings.length) {
-          // Merge baseline findings without duplicates.
-          const merged: NormalizedFinding[] = [];
-          const seen = new Set<string>();
-          for (const finding of [...aiBatchFindings, ...baselineAiFindings]) {
-            if (seen.has(finding.fingerprint)) continue;
-            seen.add(finding.fingerprint);
-            merged.push(finding);
+    // that stages completed by an older run are never re-executed. Never reuse
+    // legacy stages without per-file hashes after a snapshot change.
+    if (!compatibility.snapshotChanged) {
+      try {
+        const transmissionPath = join(loaded.path, "ai-transmission.json");
+        if (existsSync(transmissionPath)) {
+          const transmission = JSON.parse(readFileSync(transmissionPath, "utf8"));
+          const legacyStages = Array.isArray(transmission?.stages) ? transmission.stages : [];
+          const legacyCompleted = legacyStages.filter((stage: any) => stage?.status === "completed" && typeof stage?.id === "string");
+          for (const stage of legacyCompleted) {
+            resumedStageIds.add(stage.id);
           }
-          baselineAiFindings = merged;
+          // Preserve the original AI findings as an immutable baseline when no
+          // stage records exist yet, or when the legacy baseline is larger.
+          const aiBatchFindings = loaded.findingsByBatch["ai:review"] ?? [];
+          if (Object.keys(stages).length === 0 || baselineAiFindings.length < aiBatchFindings.length) {
+            // Merge baseline findings without duplicates.
+            const merged: NormalizedFinding[] = [];
+            const seen = new Set<string>();
+            for (const finding of [...aiBatchFindings, ...baselineAiFindings]) {
+              if (seen.has(finding.fingerprint)) continue;
+              seen.add(finding.fingerprint);
+              merged.push(finding);
+            }
+            baselineAiFindings = merged;
+          }
+          if (Object.keys(stages).length === 0) {
+            limitations.push(`legacy run: ${legacyCompleted.length} completed AI stage(s) reused, ${baselineAiFindings.length} baseline AI finding(s) preserved`);
+          }
         }
-        if (Object.keys(stages).length === 0) {
-          limitations.push(`legacy run: ${legacyCompleted.length} completed AI stage(s) reused, ${baselineAiFindings.length} baseline AI finding(s) preserved`);
-        }
+      } catch {
+        // ignore unreadable transmission; fall through
       }
-    } catch {
-      // ignore unreadable transmission; fall through
     }
     if (Object.keys(stages).length > 0 && completedStages.length > 0) {
-      limitations.push(`resumed AI stages: ${completedStages.length} completed, ${Object.values(stages).filter((s) => s.status !== "completed").length} pending/failed`);
+      const invalidated = completedStages.length - reusableStages.length;
+      limitations.push(`resumed AI stages: ${reusableStages.length} reused${invalidated > 0 ? `, ${invalidated} invalidated by content hash` : ""}, ${Object.values(stages).filter((s) => s.status !== "completed").length} pending/failed`);
     }
     // Never pretend the context is available when it was not recorded.
     if (resumedStageIds.has("ai:architecture") && !resumedArchitecture) {
@@ -262,7 +358,12 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
     journal = new LocalJournal(
       resolve(options.journalRoot ?? (await import("./local-journal.ts")).defaultJournalRoot()),
-      { ...loaded.meta, profile, updatedAt: new Date().toISOString() },
+      {
+        ...loaded.meta,
+        profile,
+        updatedAt: new Date().toISOString(),
+        ...(compatibility.snapshotChanged ? { fingerprint, commitSha } : {}),
+      },
       loaded.events,
     );
     journal.recordResume();
@@ -343,11 +444,13 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   // ── Native batch ──────────────────────────────────────────────────────────
   let filesScanned = 0;
   let nativeChecks = 0;
+  let nativeSkippedFiles: Array<{ file: string; reason: string }> = [];
   if (!options.skipNative) {
     await runBatch("native:rules", "native", null, async () => {
       const native = await runNativeBatch(targetDir, toolRoot);
       filesScanned = native.scannedFiles;
       nativeChecks = native.nativeChecks;
+      nativeSkippedFiles = native.skippedFiles;
       return { findings: native.findings, warnings: native.warnings, error: native.error };
     });
   }
@@ -360,7 +463,15 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   const tempDir = mkdtempSync(join(tmpdir(), "codrevia-scan-"));
   const trivyCache = process.env.CODREVIA_TRIVY_CACHE ?? join(toolRoot, ".codrevia-tools", "cache", "trivy");
   mkdirSync(trivyCache, { recursive: true });
-  const runnable = discoveries.filter((discovered) => discovered.path !== null);
+  const versionRejected = new Set<ToolId>();
+  for (const discovered of discoveries) {
+    if (discovered.path && belowMinimumVersion(discovered.version, discovered.descriptor.minVersion)) {
+      versionRejected.add(discovered.descriptor.id);
+    }
+  }
+  const runnable = discoveries.filter(
+    (discovered) => discovered.path !== null && !versionRejected.has(discovered.descriptor.id),
+  );
 
   for (const discovered of discoveries) {
     if (!discovered.path) {
@@ -381,6 +492,28 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       });
       limitations.push(`${discovered.descriptor.id} is not installed; its coverage is missing`);
       report(batch, "unavailable");
+    } else if (versionRejected.has(discovered.descriptor.id)) {
+      const descriptor = discovered.descriptor;
+      const message = `${descriptor.id} version ${discovered.version ?? "unknown"} is below the minimum supported version ${descriptor.minVersion}; engine not run`;
+      const batch = emptyBatch(`external:${descriptor.id}`, "external", descriptor.id);
+      batch.status = "failed";
+      batch.completedAt = new Date().toISOString();
+      batch.error = message;
+      batch.warnings = [message];
+      batches.push(batch);
+      scanners.push({
+        tool: descriptor.id,
+        status: "failed",
+        version: discovered.version,
+        exitCode: null,
+        durationMs: 0,
+        invocation: "(not run)",
+        findings: [],
+        error: message,
+        warnings: [message],
+      });
+      limitations.push(`${descriptor.id} failed: ${message}`);
+      report(batch, "failed");
     }
   }
 
@@ -398,6 +531,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           offline,
           rulesPath: options.semgrepRules ?? null,
           timeoutMs: options.timeoutMs,
+          signal: options.signal,
         });
       }
       if (id === "trivy") {
@@ -408,6 +542,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           cacheDir: trivyCache,
           offline,
           timeoutMs: options.timeoutMs,
+          signal: options.signal,
         });
       }
       if (id === "gitleaks") {
@@ -418,16 +553,30 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           reportPath: join(tempDir, `gitleaks-${Date.now()}.json`),
           history: options.history ?? runsHistoryScan(profile),
           timeoutMs: options.timeoutMs,
+          signal: options.signal,
         });
       }
-      return runOsvScanner({
-        binary: discovered.path!,
-        version: discovered.version,
-        targetDir,
-        reportPath: join(tempDir, `osv-${Date.now()}.json`),
-        offline,
-        timeoutMs: options.timeoutMs,
-      });
+      if (id === "osv-scanner") {
+        return runOsvScanner({
+          binary: discovered.path!,
+          version: discovered.version,
+          targetDir,
+          reportPath: join(tempDir, `osv-${Date.now()}.json`),
+          offline,
+          timeoutMs: options.timeoutMs,
+          signal: options.signal,
+        });
+      }
+      if (id === "bandit") {
+        return runBandit({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+      }
+      if (id === "gosec") {
+        return runGosec({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+      }
+      if (id === "eslint-plugin-security") {
+        return runEslintPluginSecurity({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+      }
+      return runCheckov({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
     };
 
     try {
@@ -485,19 +634,24 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     allFindings.push(...scannerResult.findings);
     if (batch.status === "completed") journal.completeBatch(batch, scannerResult.findings);
     else journal.failBatch(batch);
-    if (batch.status === "failed") limitations.push(`${scannerResult.tool} failed: ${scannerResult.error ?? "unknown error"}`);
+    if (batch.status === "failed") {
+      limitations.push(`${scannerResult.tool} failed: ${scannerResult.error ?? "unknown error"}`);
+      for (const warning of scannerResult.warnings ?? []) limitations.push(warning);
+    }
     if (batch.status === "skipped") limitations.push(`${scannerResult.tool} skipped: ${scannerResult.warnings[0] ?? "not applicable"}`);
     report(batch, batch.status);
   }
 
   // Offline database status is reported, never assumed.
+  let offlineDatabaseIncomplete = false;
   for (const descriptor of TOOL_DESCRIPTORS) {
     if (!toolIds.includes(descriptor.id) || !descriptor.requiresDatabase) continue;
     if (descriptor.id === "trivy" && offline && !trivyDatabasePresent(toolRoot)) {
+      offlineDatabaseIncomplete = true;
       limitations.push("trivy vulnerability database not found in the local cache; offline vulnerability results are incomplete");
     }
   }
-  if (offline && toolIds.length === 0) limitations.push("light profile runs native checks only");
+  if (offline && toolIds.length === 0) limitations.push("no external engines selected; native checks only");
 
   // ── Hybrid AI stage (explicit consent required) ───────────────────────────
   let aiStagesIncomplete = false;
@@ -505,11 +659,12 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     if (!options.aiConsent) {
       limitations.push("AI analysis requested without --ai-consent; no source code was transmitted");
     } else if (!options.aiTransport && !process.env.GEMINI_API_KEY) {
-      limitations.push("AI analysis was authorized but no AI transport is available in this runtime; no AI call was made");
+      // Preserve the legacy diagnostic used by existing privacy tests while
+      // still refusing to call any provider or silently report success.
+      limitations.push("AI analysis was authorized but GEMINI_API_KEY is not set and no server AI transport is available; no AI call was made");
     } else {
       await runBatch("ai:review", "ai", null, async () => {
         const { runAiAnalysis } = await import("./ai-analysis.ts");
-        const { atomicWriteJson } = await import("./sync-receipt.ts");
         const ai = await runAiAnalysis({
           targetDir,
           consent: true,
@@ -518,12 +673,19 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           resumeStageIds: resumedStageIds,
           resumedArchitecture,
           transport: options.aiTransport,
+          maxBatches: options.aiMaxBatches,
+          maxCycles: options.aiMaxCycles,
+          maxRequests: options.aiMaxRequests,
+          maxDurationMs: options.aiMaxDurationMs,
+          maxTokens: options.aiMaxTokens,
+          explicitDeferRemaining: options.aiDeferRemaining,
           commitSha,
           profile,
           configHash: fingerprint.configHash,
           persistStage: (stage) => journal.saveStage(stage),
           onProgress: (message) => options.onProgress?.({ batchId: "ai:review", status: "running", message }),
         });
+        aiResult = ai;
         atomicWriteJson(join(journal.dir, "ai-transmission.json"), {
           model: ai.model,
           at: new Date().toISOString(),
@@ -534,8 +696,11 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         for (const stage of ai.stages) {
           if (stage.status === "failed" || stage.status === "unknown" || stage.status === "pending" || stage.status === "running") {
             aiStagesIncomplete = true;
-            limitations.push(`${stage.id} ${stage.status}: ${stage.error ?? "unknown"}`);
+            limitations.push(`${stage.id} ${stage.status}: ${stage.error ?? ai.budget.exhaustedBy ?? "budget stop"}`);
           }
+        }
+        if (ai.coverage.pendingFiles.length > 0) {
+          limitations.push(`AI deferred ${ai.coverage.pendingFiles.length} pending file(s): ${ai.budget.exhaustedBy ?? "cycle-budget"}`);
         }
         if (ai.droppedFindings.length > 0) {
           limitations.push(`${ai.droppedFindings.length} AI finding(s) dropped: the cited file/line is not in this commit`);
@@ -561,24 +726,91 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   }
 
   // ── Correlation ───────────────────────────────────────────────────────────
+  const kevPath = options.kevCatalogPath ?? defaultKevCachePath(toolRoot);
+  let kevCatalog = null;
+  if (existsSync(kevPath)) {
+    kevCatalog = readKevCatalog(kevPath);
+    if (!kevCatalog) limitations.push("local KEV catalog cache could not be validated; KEV enrichment skipped");
+  } else if (options.kevCatalogPath) {
+    limitations.push("requested KEV catalog cache was not found; KEV enrichment skipped");
+  }
+  const enrichLocally = (findings: NormalizedFinding[]): NormalizedFinding[] => {
+    const result = enrichFindingsWithKev(findings, kevCatalog);
+    return result.findings;
+  };
   await runBatch(
     "correlation:dedupe",
     "correlation",
     null,
     async () => {
       const correlated = correlateFindings(allFindings);
-      return { findings: correlated.findings, warnings: correlated.duplicateCount > 0 ? [`${correlated.duplicateCount} duplicate finding(s) merged`] : [] };
+      return { findings: enrichLocally(correlated.findings), warnings: correlated.duplicateCount > 0 ? [`${correlated.duplicateCount} duplicate finding(s) merged`] : [] };
     },
     // Derived from the other batches: never persisted, so readJournal cannot double count.
     false,
   );
 
-  const correlated = correlateFindings(allFindings).findings;
+  const correlated = enrichLocally(correlateFindings(allFindings).findings);
+  const kevMatched = correlated.filter((finding) => finding.kev?.listed === true).length;
+  const intelligence = {
+    kev: {
+      status: (kevCatalog ? "loaded" : "not-loaded") as "loaded" | "not-loaded",
+      source: "CISA KEV",
+      catalogVersion: kevCatalog?.catalogVersion ?? null,
+      releasedAt: kevCatalog?.dateReleased ?? null,
+      matchedFindings: kevMatched,
+      cachePath: kevCatalog ? kevPath : null,
+      error: null,
+    },
+  };
+
+  // ── Unified coverage accounting ───────────────────────────────────────────
+  const nativeBatch = batches.find((batch) => batch.id === "native:rules");
+  const aiCoverage = (aiResult as AiAnalysisResult | null)?.coverage;
+  const coverage = applyCoverageOutcome(coverageManifest, toolIds, {
+    native: options.skipNative
+      ? { status: "skipped" }
+      : {
+          status: nativeBatch?.status === "completed" ? "completed" : "failed",
+          error: nativeBatch?.error ?? null,
+          skippedFiles: nativeSkippedFiles,
+        },
+    engines: Object.fromEntries(toolIds.map((id) => {
+      const scanner = scanners.find((entry) => entry.tool === id);
+      return [id, scanner
+        ? { status: scanner.status, reason: scanner.error ?? scanner.warnings[0] ?? null }
+        : { status: "unavailable", reason: "no scanner result was produced" }];
+    })),
+    ai: {
+      requested: aiRequested,
+      consent: !!options.aiConsent,
+      enabled: aiResult !== null,
+      analyzedFiles: aiCoverage?.analyzedFiles ?? [],
+      failedFiles: aiCoverage?.failedFiles ?? [],
+      deferredFiles: aiCoverage?.deferredFiles ?? [],
+      pendingFiles: aiCoverage?.pendingFiles ?? [],
+    },
+  });
+  for (const limitation of coverage.limitations) limitations.push(limitation);
+  if (aiRequested && coverage.layers.ai.deferred > 0) {
+    limitations.push(`AI file coverage is partial: ${coverage.layers.ai.analyzed}/${coverage.layers.ai.eligible} eligible file(s) analyzed, ${coverage.layers.ai.deferred} deferred`);
+  }
+  if (coverage.layers.native.failed > 0) limitations.push(`native coverage has ${coverage.layers.native.failed} failed file(s)`);
+  if (coverage.layers.native.deferred > 0) limitations.push(`native coverage is partial: ${coverage.layers.native.analyzed}/${coverage.layers.native.eligible} eligible file(s) analyzed, ${coverage.layers.native.deferred} deferred`);
+  for (const [engineId, layer] of Object.entries(coverage.layers.engines)) {
+    if (layer.deferred > 0 || layer.failed > 0) {
+      limitations.push(`${engineId} coverage is incomplete: ${layer.analyzed}/${layer.eligible} analyzed, ${layer.deferred} deferred, ${layer.failed} failed`);
+    }
+  }
+  atomicWriteJson(join(journal.dir, "coverage.json"), coverage);
 
   // ── Status ────────────────────────────────────────────────────────────────
-  const failed = batches.filter((batch) => batch.status === "failed");
-  const skipped = batches.filter((batch) => batch.status === "skipped");
-  const anyCompleted = batches.some((batch) => batch.status === "completed");
+  // The derived correlation batch alone never makes a run with no completed
+  // engine look successful.
+  const substantive = batches.filter((batch) => batch.id !== "correlation:dedupe");
+  const failed = substantive.filter((batch) => batch.status === "failed");
+  const skipped = substantive.filter((batch) => batch.status === "skipped");
+  const anyCompleted = substantive.some((batch) => batch.status === "completed");
   let status: RunStatus;
   if (!anyCompleted) status = "failed";
   else if (failed.length > 0) status = "partially_completed";
@@ -591,6 +823,13 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       if (status === "completed") status = "completed_with_warnings";
     }
   }
+  // An offline scan missing its local vulnerability database ran, but its
+  // dependency coverage is incomplete; never present it as a clean completed run.
+  if (status === "completed" && offlineDatabaseIncomplete) status = "completed_with_warnings";
+  const hasIncompleteCoverage = (!options.skipNative && (coverage.layers.native.deferred > 0 || coverage.layers.native.failed > 0))
+    || (aiRequested && coverage.layers.ai.deferred > 0) || coverage.layers.ai.failed > 0
+    || Object.values(coverage.layers.engines).some((layer) => layer.deferred > 0 || layer.failed > 0);
+  if (status === "completed" && hasIncompleteCoverage) status = "completed_with_warnings";
 
   try {
     rmSync(tempDir, { recursive: true, force: true });
@@ -617,5 +856,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     findings: correlated,
     limitations,
     journalPath: journal.dir,
+    coverage,
+    intelligence,
   };
 }

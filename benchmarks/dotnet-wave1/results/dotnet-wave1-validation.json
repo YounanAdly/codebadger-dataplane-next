@@ -1,0 +1,445 @@
+{
+  "schema": "codrevia.dotnet-wave1-benchmark.v1",
+  "generatedAt": "2026-12-18T23:19:19.626Z",
+  "tools": {
+    "native": "src/lib/reviewer-core/rules-scanner.ts",
+    "semgrep": "1.189.0",
+    "semgrepVersion": "1.189.0",
+    "semgrepBinary": "/Users/yabakhitnetways.com/.codrevia/tools-phase31/bin/semgrep",
+    "semgrepBinaryPresent": true,
+    "semgrepRegistryPin": "1.189.0",
+    "semgrepPinStatus": "match",
+    "semgrepSelection": "isolated-tools-phase31-default"
+  },
+  "scope": {
+    "vulnerableFiles": 4,
+    "secureFiles": 4,
+    "expectedUniqueVulnerabilities": 9
+  },
+  "raw": {
+    "totalFindings": 16,
+    "nativeFindings": 9,
+    "semgrepFindings": 7,
+    "matchedExpectations": 16,
+    "unmatchedFindings": 0,
+    "secureFindings": 0,
+    "coveredUniqueExpectations": 9,
+    "missingExpectations": []
+  },
+  "correlated": {
+    "totalFindings": 9,
+    "matchedExpectations": 9,
+    "unexpectedFindings": 0,
+    "secureFindings": 0,
+    "coveredUniqueExpectations": 9,
+    "falseNegatives": 0,
+    "missingExpectations": [],
+    "findings": [
+      {
+        "file": "vulnerable/Controllers/IntegrationsController.cs",
+        "line": 11,
+        "cwe": "CWE-918",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-ssrf-dotnet-httpclient",
+          "codrevia-csharp-httpclient-request-url"
+        ]
+      },
+      {
+        "file": "vulnerable/Controllers/IntegrationsController.cs",
+        "line": 17,
+        "cwe": "CWE-22",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-path-traversal-dotnet-request-file",
+          "codrevia-csharp-path-traversal-request-file"
+        ]
+      },
+      {
+        "file": "vulnerable/Controllers/IntegrationsController.cs",
+        "line": 23,
+        "cwe": "CWE-78",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-injection-dotnet-process-shell",
+          "codrevia-csharp-command-injection-process-start"
+        ]
+      },
+      {
+        "file": "vulnerable/Controllers/OrdersController.cs",
+        "line": 11,
+        "cwe": "CWE-639",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-authz-dotnet-client-supplied-tenant-id",
+          "codrevia-csharp-client-supplied-tenant-id"
+        ]
+      },
+      {
+        "file": "vulnerable/Controllers/OrdersController.cs",
+        "line": 20,
+        "cwe": "CWE-89",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-sqli-dotnet-raw",
+          "codrevia-csharp-sql-raw-interpolation"
+        ]
+      },
+      {
+        "file": "vulnerable/Controllers/OrdersController.cs",
+        "line": 25,
+        "cwe": "CWE-862",
+        "engines": [
+          "native"
+        ],
+        "rules": [
+          "sec-authz-permit-all-sensitive"
+        ]
+      },
+      {
+        "file": "vulnerable/Security/HttpClientConfig.cs",
+        "line": 6,
+        "cwe": "CWE-295",
+        "engines": [
+          "native"
+        ],
+        "rules": [
+          "sec-tls-dotnet-php-disabled"
+        ]
+      },
+      {
+        "file": "vulnerable/Security/JwtConfig.cs",
+        "line": 8,
+        "cwe": "CWE-347",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-auth-dotnet-jwt-validation-disabled",
+          "codrevia-csharp-jwt-validation-disabled"
+        ]
+      },
+      {
+        "file": "vulnerable/Security/JwtConfig.cs",
+        "line": 15,
+        "cwe": "CWE-347",
+        "engines": [
+          "native",
+          "semgrep"
+        ],
+        "rules": [
+          "sec-auth-dotnet-readjwttoken-unvalidated",
+          "codrevia-csharp-jwt-read-token"
+        ]
+      }
+    ]
+  },
+  "rawFindings": [
+    {
+      "engine": "native",
+      "ruleId": "sec-ssrf-dotnet-httpclient",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 11,
+      "cwes": [
+        "CWE-918"
+      ],
+      "severity": "high"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-path-traversal-dotnet-request-file",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 17,
+      "cwes": [
+        "CWE-22"
+      ],
+      "severity": "high"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-injection-dotnet-process-shell",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 23,
+      "cwes": [
+        "CWE-78"
+      ],
+      "severity": "critical"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-authz-dotnet-client-supplied-tenant-id",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 11,
+      "cwes": [
+        "CWE-639",
+        "CWE-290",
+        "CWE-863"
+      ],
+      "severity": "high"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-sqli-dotnet-raw",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 20,
+      "cwes": [
+        "CWE-89"
+      ],
+      "severity": "critical"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-authz-permit-all-sensitive",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 25,
+      "cwes": [
+        "CWE-862",
+        "CWE-306"
+      ],
+      "severity": "critical"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-tls-dotnet-php-disabled",
+      "file": "vulnerable/Security/HttpClientConfig.cs",
+      "line": 6,
+      "cwes": [
+        "CWE-295"
+      ],
+      "severity": "critical"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-auth-dotnet-jwt-validation-disabled",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 8,
+      "cwes": [
+        "CWE-347",
+        "CWE-287"
+      ],
+      "severity": "critical"
+    },
+    {
+      "engine": "native",
+      "ruleId": "sec-auth-dotnet-readjwttoken-unvalidated",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 15,
+      "cwes": [
+        "CWE-347",
+        "CWE-287"
+      ],
+      "severity": "critical"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-httpclient-request-url",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 11,
+      "cwes": [
+        "CWE-918"
+      ],
+      "severity": "error"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-path-traversal-request-file",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 17,
+      "cwes": [
+        "CWE-22"
+      ],
+      "severity": "error"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-command-injection-process-start",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 23,
+      "cwes": [
+        "CWE-78"
+      ],
+      "severity": "error"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-client-supplied-tenant-id",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 11,
+      "cwes": [
+        "CWE-639",
+        "CWE-290"
+      ],
+      "severity": "warning"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-sql-raw-interpolation",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 20,
+      "cwes": [
+        "CWE-89"
+      ],
+      "severity": "error"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-jwt-validation-disabled",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 8,
+      "cwes": [
+        "CWE-347",
+        "CWE-287"
+      ],
+      "severity": "error"
+    },
+    {
+      "engine": "semgrep",
+      "ruleId": "codrevia-csharp-jwt-read-token",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 15,
+      "cwes": [
+        "CWE-347",
+        "CWE-287"
+      ],
+      "severity": "error"
+    }
+  ],
+  "unmatchedRawFindings": [],
+  "expectations": [
+    {
+      "id": "jwt-validation-disabled",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 8,
+      "cwe": "CWE-347",
+      "severity": "critical",
+      "nativeRule": "sec-auth-dotnet-jwt-validation-disabled",
+      "semgrepRule": "codrevia-csharp-jwt-validation-disabled",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "jwt-read-token-unvalidated",
+      "file": "vulnerable/Security/JwtConfig.cs",
+      "line": 15,
+      "cwe": "CWE-347",
+      "severity": "critical",
+      "nativeRule": "sec-auth-dotnet-readjwttoken-unvalidated",
+      "semgrepRule": "codrevia-csharp-jwt-read-token",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "tenant-id-from-request",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 11,
+      "cwe": "CWE-639",
+      "severity": "high",
+      "nativeRule": "sec-authz-dotnet-client-supplied-tenant-id",
+      "semgrepRule": "codrevia-csharp-client-supplied-tenant-id",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "raw-sql-interpolation",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 20,
+      "cwe": "CWE-89",
+      "severity": "critical",
+      "nativeRule": "sec-sqli-dotnet-raw",
+      "semgrepRule": "codrevia-csharp-sql-raw-interpolation",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "anonymous-destructive-action",
+      "file": "vulnerable/Controllers/OrdersController.cs",
+      "line": 25,
+      "cwe": "CWE-862",
+      "severity": "critical",
+      "nativeRule": "sec-authz-permit-all-sensitive",
+      "semgrepRule": null,
+      "nativeHits": 1,
+      "semgrepHits": 0
+    },
+    {
+      "id": "httpclient-request-ssrf",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 11,
+      "cwe": "CWE-918",
+      "severity": "high",
+      "nativeRule": "sec-ssrf-dotnet-httpclient",
+      "semgrepRule": "codrevia-csharp-httpclient-request-url",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "file-path-traversal",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 17,
+      "cwe": "CWE-22",
+      "severity": "high",
+      "nativeRule": "sec-path-traversal-dotnet-request-file",
+      "semgrepRule": "codrevia-csharp-path-traversal-request-file",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "process-shell-injection",
+      "file": "vulnerable/Controllers/IntegrationsController.cs",
+      "line": 23,
+      "cwe": "CWE-78",
+      "severity": "critical",
+      "nativeRule": "sec-injection-dotnet-process-shell",
+      "semgrepRule": "codrevia-csharp-command-injection-process-start",
+      "nativeHits": 1,
+      "semgrepHits": 1
+    },
+    {
+      "id": "tls-validation-bypass",
+      "file": "vulnerable/Security/HttpClientConfig.cs",
+      "line": 6,
+      "cwe": "CWE-295",
+      "severity": "critical",
+      "nativeRule": "sec-tls-dotnet-php-disabled",
+      "semgrepRule": null,
+      "nativeHits": 1,
+      "semgrepHits": 0
+    }
+  ],
+  "projectIntelligenceLegacy": {
+    "languages": [
+      "csharp"
+    ],
+    "projectTypes": [
+      "dotnet-csharp"
+    ],
+    "frameworks": [
+      "aspnet-classic",
+      "central-package-management",
+      "ef-core",
+      "tfm:net48"
+    ],
+    "packageManagers": [
+      "nuget"
+    ],
+    "lockfiles": [
+      "packages.lock.json"
+    ]
+  }
+}

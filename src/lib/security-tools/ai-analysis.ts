@@ -27,11 +27,14 @@ import type { StageRecord } from "./local-journal.ts";
 import {
   buildRepositoryContextIndex,
   planContextBatches,
+  planContextCoverage,
   type ContextBatch,
+  type ContextPlanCoverage,
   type RepositoryContextIndex,
 } from "./ai-context.ts";
+import { buildDotnetSecurityContext, relatedContextSnippets, type DotnetSecurityContext } from "./dotnet-context.ts";
 
-export type AiStage = "architecture" | "module" | "investigation";
+export type AiStage = "architecture" | "module" | "investigation" | "reconciliation";
 
 export interface AiTransportRequest {
   system: string;
@@ -65,7 +68,7 @@ export type AiTransportResult = string | {
 export type AiTransport = (request: AiTransportRequest) => Promise<AiTransportResult>;
 
 /** Version of the stage instructions; recorded so a resume can be audited. */
-export const AI_PROMPT_VERSION = "codrevia-ai-stage-v1";
+export const AI_PROMPT_VERSION = "codrevia-ai-stage-v2";
 
 export interface AiStageResult {
   id: string;
@@ -89,7 +92,21 @@ export interface AiAnalysisOptions {
   localFindings?: NormalizedFinding[];
   model?: string;
   transport?: AiTransport;
+  /** Module batches processed per continuation cycle (default 64). */
   maxBatches?: number;
+  /** Maximum numbered cycles in one run (default 16). Finite by design. */
+  maxCycles?: number;
+  /** Hard cap on AI transport requests for this run (default 1024). */
+  maxRequests?: number;
+  /** Wall-clock budget in milliseconds (default 30 minutes). */
+  maxDurationMs?: number;
+  /** Token budget in provider-reported tokens (default 2,000,000 when reported). */
+  maxTokens?: number;
+  /** Treat remaining eligible files as explicitly deferred by the user. */
+  explicitDeferRemaining?: boolean;
+  maxFilesPerBatch?: number;
+  maxCharsPerBatch?: number;
+  maxTotalFiles?: number;
   onProgress?: (message: string) => void;
   /** Stage ids already completed and safe to reuse (resume). */
   resumeStageIds?: Iterable<string>;
@@ -108,6 +125,21 @@ export interface AiAnalysisOptions {
   configHash?: string | null;
 }
 
+export interface AiCoverage {
+  eligibleFiles: number;
+  excludedFiles: number;
+  plannedBatches: number;
+  selectedFiles: number;
+  analyzedFiles: string[];
+  failedFiles: string[];
+  /** Eligible files not yet processed because a continuation budget stopped the run. */
+  pendingFiles: Array<{ file: string; reason: string }>;
+  deferredFiles: Array<{ file: string; reason: string }>;
+  coveragePercent: number;
+  limits: ContextPlanCoverage["limits"];
+  indexTruncated: boolean;
+}
+
 export interface AiAnalysisResult {
   status: "completed" | "partial" | "failed" | "skipped";
   model: string;
@@ -118,6 +150,21 @@ export interface AiAnalysisResult {
   transmitted: Array<{ file: string; bytes: number }>;
   droppedFindings: Array<{ file: string; line: number; reason: string }>;
   error: string | null;
+  coverage: AiCoverage;
+  budget: {
+    maxBatchesPerCycle: number;
+    maxCycles: number;
+    cyclesRun: number;
+    maxRequests: number;
+    requestsUsed: number;
+    maxDurationMs: number;
+    elapsedMs: number;
+    maxTokens: number;
+    tokensUsed: number;
+    tokensReported: boolean;
+    exhaustedBy: string | null;
+  };
+  dotnetContext: DotnetSecurityContext | null;
 }
 
 const SYSTEM_PROMPT = `You are Codrevia's application security reviewer.
@@ -246,13 +293,22 @@ function architecturePrompt(index: RepositoryContextIndex): string {
   ].join("\n");
 }
 
-function modulePrompt(batch: ContextBatch, architecture: AiArchitecture | null): string {
+function modulePrompt(batch: ContextBatch, architecture: AiArchitecture | null, context: DotnetSecurityContext | null): string {
+  const related = context ? relatedContextSnippets(context, batch.files) : [];
+  const relatedBlock = related.length > 0
+    ? [
+        "Related source-derived symbol signatures/contracts (not full source; use only as context):",
+        ...related.flatMap((entry) => [`// related: ${entry.path}`, ...entry.lines]),
+      ]
+    : [];
   return [
     architecture ? `Architecture summary: ${architecture.summary}` : "Architecture summary: not available.",
     architecture ? `Trust boundaries: ${architecture.trustBoundaries.join("; ")}` : "",
     "Review this module for exploitable vulnerabilities, including cross-file risks you can infer from these files.",
     "Also report security gaps that deterministic rules usually miss: authorization checks, tenant isolation, business logic, and state changes without guard.",
+    "A helper or attribute name does not prove authorization; require evidence of the check, user/resource identity, and ownership/tenant predicate.",
     `Files: ${batch.files.join(", ")}`,
+    ...relatedBlock,
     "",
     batch.content,
   ].filter(Boolean).join("\n");
@@ -280,6 +336,10 @@ function investigationPrompt(
   ].filter(Boolean).join("\n");
 }
 
+function explicitDeferRemainingLabel(options: AiAnalysisOptions): boolean {
+  return options.explicitDeferRemaining === true;
+}
+
 export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnalysisResult> {
   const model = options.model ?? process.env.GEMINI_MODEL?.trim() ?? DEFAULT_GEMINI_MODEL;
   const result: AiAnalysisResult = {
@@ -292,6 +352,17 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     transmitted: [],
     droppedFindings: [],
     error: null,
+    coverage: {
+      eligibleFiles: 0, excludedFiles: 0, plannedBatches: 0, selectedFiles: 0, analyzedFiles: [], failedFiles: [], pendingFiles: [],
+      deferredFiles: [], coveragePercent: 0,
+      limits: { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 64, maxTotalFiles: 10_000 },
+      indexTruncated: false,
+    },
+    budget: {
+      maxBatchesPerCycle: 64, maxCycles: 16, cyclesRun: 0, maxRequests: 1024, requestsUsed: 0,
+      maxDurationMs: 30 * 60 * 1000, elapsedMs: 0, maxTokens: 2_000_000, tokensUsed: 0, tokensReported: false, exhaustedBy: null,
+    },
+    dotnetContext: null,
   };
 
   if (!options.consent) {
@@ -300,9 +371,28 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   }
 
   const transport = options.transport ?? createGeminiTransport();
+  const maxBatchesPerCycle = Math.max(1, Math.floor(options.maxBatches ?? 64));
+  const maxCycles = Math.max(1, Math.floor(options.maxCycles ?? 16));
+  const maxRequests = Math.max(1, Math.floor(options.maxRequests ?? 1024));
+  const maxDurationMs = Math.max(1, Math.floor(options.maxDurationMs ?? 30 * 60 * 1000));
+  const maxTokens = Math.max(1, Math.floor(options.maxTokens ?? 2_000_000));
+  const runStartedMs = Date.now();
+  let requestCount = 0;
+  let tokensUsed = 0;
+  let tokensReported = false;
+  let budgetStopReason: string | null = null;
+  let cycleLimitReached = false;
+  const checkBudget = (): string | null => {
+    if (budgetStopReason) return budgetStopReason;
+    if (requestCount >= maxRequests) budgetStopReason = "request-budget";
+    else if (Date.now() - runStartedMs >= maxDurationMs) budgetStopReason = "time-budget";
+    else if (tokensReported && tokensUsed >= maxTokens) budgetStopReason = "token-budget";
+    return budgetStopReason;
+  };
   // Metadata of the most recent transport call, copied into the stage record.
   let lastExecution: { provider: string | null; model: string | null; usage: AiStageUsage | null; requestId: string | null } | null = null;
   const runTransport = async (request: AiTransportRequest): Promise<string> => {
+    requestCount += 1;
     const answer = await transport(request);
     if (typeof answer === "string") {
       lastExecution = null;
@@ -314,22 +404,57 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       usage: answer.usage ?? null,
       requestId: answer.requestId ?? null,
     };
+    const usage = answer.usage;
+    if (usage?.reported && typeof usage.totalTokens === "number") {
+      tokensReported = true;
+      tokensUsed += Math.max(0, usage.totalTokens);
+    }
     return answer.text;
   };
   const index = buildRepositoryContextIndex(options.targetDir);
-  const batches = planContextBatches(index, { maxBatches: options.maxBatches ?? 12 });
-  // Identifies the analysed source set, so a resume can prove it matches.
+  // Plan ALL eligible batches so batch ids stay stable across continuation
+  // cycles and resumes. maxBatches is the per-cycle execution budget.
+  const plan = planContextCoverage(index, {
+    maxBatches: Math.max(1, index.files.length),
+    maxFilesPerBatch: options.maxFilesPerBatch,
+    maxCharsPerBatch: options.maxCharsPerBatch,
+    maxTotalFiles: options.maxTotalFiles,
+  });
+  const batches = plan.batches;
+  const indexByPath = new Map(index.files.map((file) => [file.path, file]));
+  const dotnetContext = buildDotnetSecurityContext(index.files.map((file) => ({ path: file.path, content: file.content })));
+  result.dotnetContext = dotnetContext;
+  result.coverage = {
+    eligibleFiles: index.totals.scanned,
+    excludedFiles: index.excluded.filter((entry) => entry.reason !== "excluded-dir").length,
+    plannedBatches: batches.length,
+    selectedFiles: plan.selectedCount,
+    analyzedFiles: [],
+    failedFiles: [],
+    pendingFiles: [],
+    deferredFiles: [...plan.deferredFiles],
+    coveragePercent: 0,
+    limits: {
+      ...plan.limits,
+      maxBatches: maxBatchesPerCycle,
+    },
+    indexTruncated: index.truncated,
+  };
+  // Identifies the exact analysed content set (including file bytes), so changed
+  // source cannot reuse stale AI results when Git HEAD is unchanged.
   const contextFingerprint = createHash("sha256")
     .update(JSON.stringify({
       commitSha: options.commitSha ?? null,
       configHash: options.configHash ?? null,
-      files: index.files.map((file) => file.path).sort(),
+      promptVersion: AI_PROMPT_VERSION,
+      files: index.files.map((file) => `${file.path}:${file.sha256}`).sort(),
     }))
     .digest("hex")
     .slice(0, 32);
   const progress = options.onProgress ?? (() => {});
   const resumed = new Set(options.resumeStageIds ?? []);
   let stopAll = false;
+  let currentCycle: number | null = null;
   const persistStage = options.persistStage ?? options.onStagePersist ?? options.stageRecorder;
   const makeStageRecord = (input: {
     id: string;
@@ -342,6 +467,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     error: string | null;
     errorClass: string | null;
     architecture?: StageRecord["architecture"];
+    cycle?: number | null;
   }): StageRecord => ({
     id: input.id,
     type: input.type,
@@ -365,6 +491,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     requestId: lastExecution?.requestId ?? null,
     attempts: 1,
     contextFingerprint,
+    fileHashes: Object.fromEntries(input.files.map((file) => [file, indexByPath.get(file)?.sha256 ?? null])),
+    cycle: input.cycle ?? currentCycle ?? null,
     promptVersion: AI_PROMPT_VERSION,
   });
   const classifyError = (error: unknown): { status: "failed" | "unknown"; errorClass: string | null; message: string; stop: boolean } => {
@@ -402,6 +530,10 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     // architecture view the original run produced.
     result.architecture = options.resumedArchitecture ?? null;
     result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
+  } else if (checkBudget()) {
+    stopAll = true;
+    result.stages.push({ id: "ai:architecture", stage: "architecture", status: "pending", findings: 0, error: null, files: architectureFiles });
+    persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "pending", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: null, error: null, errorClass: null }));
   } else {
     persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "running", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: null, error: null, errorClass: null }));
     try {
@@ -509,20 +641,94 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
   };
 
-  // ── Stage C/F: module review with gap discovery ───────────────────────────
-  for (const batch of batches) {
-    if (stopAll) {
-      const stageId = `ai:${batch.id}`;
-      // Never downgrade an already-completed stage to pending.
-      if (resumed.has(stageId)) {
-        result.stages.push({ id: stageId, stage: "module", status: "completed", findings: 0, error: null, files: batch.files });
-        continue;
-      }
-      result.stages.push({ id: stageId, stage: "module", status: "pending", findings: 0, error: null, files: batch.files });
-      persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
+  // ── Stage C/F: bounded continuation cycles of module review ───────────────
+  let cyclesRun = 0;
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+    const batch = batches[batchIndex];
+    const stageId = `ai:${batch.id}`;
+    const cycle = Math.floor(batchIndex / maxBatchesPerCycle) + 1;
+    // Reuse a completed unchanged stage without a request, even after a budget stop.
+    if (resumed.has(stageId)) {
+      result.stages.push({ id: stageId, stage: "module", status: "completed", findings: 0, error: null, files: batch.files });
       continue;
     }
-    await reviewBatch(batch, "module", modulePrompt(batch, result.architecture), `ai:${batch.id}`);
+    currentCycle = cycle;
+    try {
+      if (cycle > maxCycles) {
+        cycleLimitReached = true;
+        result.stages.push({ id: stageId, stage: "module", status: "pending", findings: 0, error: null, files: batch.files });
+        persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
+        continue;
+      }
+      if (!stopAll && checkBudget()) stopAll = true;
+      if (stopAll || budgetStopReason) {
+        result.stages.push({ id: stageId, stage: "module", status: "pending", findings: 0, error: null, files: batch.files });
+        persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
+        continue;
+      }
+      cyclesRun = Math.max(cyclesRun, cycle);
+      await reviewBatch(batch, "module", modulePrompt(batch, result.architecture, dotnetContext), stageId);
+    } finally {
+      currentCycle = null;
+    }
+  }
+  result.budget.cyclesRun = cyclesRun;
+
+  // ── Cross-batch reconciliation (evidence-backed integration) ─────────────
+  if (!stopAll && batches.length > 1) {
+    const stageId = "ai:reconciliation";
+    if (resumed.has(stageId)) {
+      result.stages.push({ id: stageId, stage: "reconciliation", status: "completed", findings: 0, error: null, files: [] });
+    } else if (checkBudget()) {
+      stopAll = true;
+      result.stages.push({ id: stageId, stage: "reconciliation", status: "pending", findings: 0, error: null, files: [] });
+      persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: "pending", files: [], findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
+    } else {
+      const startedAt = new Date().toISOString();
+      persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: "running", files: [], findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
+      const edgeLines = dotnetContext.edges.slice(0, 80).map((edge) => `- ${edge.from} --${edge.relation}--> ${edge.target} (${edge.confidence})`);
+      const controlLines = dotnetContext.authControls.slice(0, 40).map((control) => `- ${control.file}:${control.line} [${control.kind}] ${control.evidence}`);
+      const findingLines = result.findings.slice(0, 80).map((finding) => `- ${finding.file}:${finding.line} ${finding.severity} ${finding.title}`);
+      const user = [
+        result.architecture ? `Architecture summary: ${result.architecture.summary}` : "",
+        "Reconcile findings across all module batches. Connect findings in the same data/execution flow, look for security controls located in other files, and revise potential authorization/tenant findings only with concrete evidence.",
+        "Do not treat a method name or attribute alone as proof. Keep uncertainty explicit when relationships are unresolved.",
+        "Source-derived relationships:",
+        edgeLines.join("\n") || "- none resolved",
+        "Authorization/tenant controls found:",
+        controlLines.join("\n") || "- none found",
+        "Findings so far:",
+        findingLines.join("\n") || "- none",
+        'Reply as JSON: {"findings":[...],"assessments":[{"file":"...","line":1,"assessment":"confirmed|uncertain|false_positive","reason":"..."}]}',
+      ].filter(Boolean).join("\n");
+      try {
+        const text = await runTransport({ system: SYSTEM_PROMPT, user, stage: "reconciliation", stageId });
+        const parsed = parseJsonObject(text);
+        if (parsed) {
+          const assessments = Array.isArray(parsed.assessments) ? parsed.assessments : [];
+          for (const item of assessments) {
+            const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
+            if (!file) continue;
+            result.assessments.push({
+              fingerprint: "", file, line: Number(item?.line ?? 0),
+              assessment: `${String(item?.assessment ?? "unknown")}: ${String(item?.reason ?? "").slice(0, 300)}`,
+            });
+          }
+          const before = result.findings.length;
+          collect(parsed, stageId, "reconciliation", []);
+          const stageFindings = result.findings.slice(before);
+          persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: "completed", files: [], findings: stageFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+        } else {
+          result.stages.push({ id: stageId, stage: "reconciliation", status: "failed", findings: 0, error: "response was not valid JSON", files: [] });
+          persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: "failed", files: [], findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
+        }
+      } catch (error) {
+        const classified = classifyError(error);
+        result.stages.push({ id: stageId, stage: "reconciliation", status: classified.status, findings: 0, error: classified.message, files: [] });
+        persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: classified.status, files: [], findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass }));
+        if (classified.stop) stopAll = true;
+      }
+    }
   }
 
   // ── Stage D/E: investigate local scanner findings ─────────────────────────
@@ -539,6 +745,10 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         const stageId = "ai:investigation";
         if (resumed.has(stageId)) {
           result.stages.push({ id: stageId, stage: "investigation", status: "completed", findings: 0, error: null, files: batch.files });
+        } else if (checkBudget()) {
+          stopAll = true;
+          result.stages.push({ id: stageId, stage: "investigation", status: "pending", findings: 0, error: null, files: batch.files });
+          persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
         } else {
           const startedAt = new Date().toISOString();
           persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
@@ -589,9 +799,62 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
   }
 
+  const eligiblePaths = new Set(index.files.map((file) => file.path));
+  const analyzed = new Set<string>();
+  const failedFiles = new Set<string>();
+  const pending = new Map<string, string>();
+  const deferred = new Map<string, string>();
+  const pendingReason = explicitDeferRemainingLabel(options) ? "user-deferred" : (budgetStopReason ?? (cycleLimitReached ? "cycle-budget" : "cycle-budget"));
+  for (const stage of result.stages) {
+    if (!["module", "investigation", "reconciliation"].includes(stage.stage)) continue;
+    for (const file of stage.files) {
+      if (!eligiblePaths.has(file)) continue;
+      if (stage.status === "completed") analyzed.add(file);
+      else if (stage.status === "failed" || stage.status === "unknown") failedFiles.add(file);
+      else pending.set(file, stage.status === "pending" ? pendingReason : "stage-incomplete");
+    }
+  }
+  for (const file of analyzed) { pending.delete(file); deferred.delete(file); }
+  for (const file of failedFiles) { pending.delete(file); deferred.delete(file); }
+  for (const entry of plan.deferredFiles) {
+    if (analyzed.has(entry.file) || failedFiles.has(entry.file) || pending.has(entry.file)) continue;
+    deferred.set(entry.file, options.explicitDeferRemaining ? "user-deferred" : entry.reason);
+  }
+  const pendingEntries: Array<{ file: string; reason: string }> = [];
+  for (const [file, reason] of pending.entries()) {
+    if (analyzed.has(file) || failedFiles.has(file)) continue;
+    if (options.explicitDeferRemaining) deferred.set(file, "user-deferred");
+    else pendingEntries.push({ file, reason });
+  }
+  // Pending entries stay visible as deferred in coverage accounting (with a
+  // distinct budget reason) AND as pendingFiles, so completion is never claimed.
+  for (const entry of pendingEntries) deferred.set(entry.file, entry.reason);
+  result.coverage.analyzedFiles = [...analyzed].sort();
+  result.coverage.failedFiles = [...failedFiles].sort();
+  result.coverage.pendingFiles = pendingEntries.sort((a, b) => a.file.localeCompare(b.file));
+  result.coverage.deferredFiles = [...deferred.entries()].map(([file, reason]) => ({ file, reason })).sort((a, b) => a.file.localeCompare(b.file));
+  result.coverage.coveragePercent = result.coverage.eligibleFiles > 0
+    ? Math.round((analyzed.size / result.coverage.eligibleFiles) * 100)
+    : 100;
+  result.budget = {
+    maxBatchesPerCycle,
+    maxCycles,
+    cyclesRun: result.budget.cyclesRun,
+    maxRequests,
+    requestsUsed: requestCount,
+    maxDurationMs,
+    elapsedMs: Date.now() - runStartedMs,
+    maxTokens,
+    tokensUsed,
+    tokensReported,
+    exhaustedBy: budgetStopReason ?? (cycleLimitReached ? "cycle-budget" : null),
+  };
+
   const failed = result.stages.filter((stage) => stage.status === "failed" || stage.status === "unknown");
   const completed = result.stages.filter((stage) => stage.status === "completed");
   result.status = completed.length === 0 ? "failed" : failed.length > 0 ? "partial" : "completed";
+  const nonUserDeferred = result.coverage.deferredFiles.some((entry) => entry.reason !== "user-deferred");
+  if (result.status === "completed" && (result.coverage.pendingFiles.length > 0 || nonUserDeferred)) result.status = "partial";
   if (failed.length > 0 && !result.error) result.error = failed[0].error;
   return result;
 }
