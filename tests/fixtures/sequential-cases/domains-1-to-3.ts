@@ -523,7 +523,8 @@ export const DOMAINS_1_TO_3_SPECS: RuleSequentialTestSpec[] = [
       { label: "UseShellExecute = false with ArgumentList", file: "src/Runner.cs", content: `psi.UseShellExecute = false; psi.ArgumentList.Add(folder);` },
     ],
     edges: [
-      { label: "UseShellExecute = true flagged", file: "src/Runner.cs", content: `psi.UseShellExecute = true;`, expectHit: true },
+      { label: "Bare UseShellExecute = true with fixed executable not flagged", file: "src/Runner.cs", content: `psi.UseShellExecute = true;`, expectHit: false },
+      { label: "UseShellExecute = true with dynamic Arguments flagged", file: "src/Runner.cs", content: `psi.Arguments = "/c " + Request.Query["cmd"];\npsi.UseShellExecute = true;`, expectHit: true },
     ],
   },
   {

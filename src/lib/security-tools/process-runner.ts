@@ -15,7 +15,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
-export type ProcessStatus = "ok" | "exit-error" | "timeout" | "spawn-error" | "output-overflow";
+export type ProcessStatus = "ok" | "exit-error" | "timeout" | "cancelled" | "spawn-error" | "output-overflow";
 
 export interface ProcessSpec {
   command: string;
@@ -65,6 +65,10 @@ const ENV_ALLOW_LIST = [
   "https_proxy",
   "no_proxy",
   "CODREVIA_TOOL_DIR",
+  "CODREVIA_ESLINT_HOME",
+  "GOCACHE",
+  "GOMODCACHE",
+  "GOPATH",
 ];
 
 export class UnsafeCommandError extends Error {
@@ -168,7 +172,7 @@ export function runProcess(spec: ProcessSpec): Promise<ProcessResult> {
 
     const timer = setTimeout(() => kill("timeout", `scanner exceeded the ${timeoutMs} ms timeout`), timeoutMs);
 
-    const onAbort = () => kill("spawn-error", "scanner cancelled");
+    const onAbort = () => kill("cancelled", "scanner cancelled");
     if (spec.signal) {
       if (spec.signal.aborted) onAbort();
       else spec.signal.addEventListener("abort", onAbort, { once: true });

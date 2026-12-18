@@ -18,6 +18,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { BatchRecord, NormalizedFinding, ScanFingerprint, ScanProfile, RunStatus } from "./types.ts";
+import { upgradeFindingList } from "./finding-schema.ts";
 
 export interface JournalMeta {
   runId: string;
@@ -87,6 +88,10 @@ export interface StageRecord {
   attempts?: number;
   /** Fingerprint of the analysed source set (commit + config + file list). */
   contextFingerprint?: string | null;
+  /** Per-file content hashes covered by this stage (for granular resume/reuse). */
+  fileHashes?: Record<string, string | null>;
+  /** Continuation cycle number in which this module batch ran (1-based). */
+  cycle?: number | null;
   /** Version of the stage instructions. */
   promptVersion?: string | null;
 }
@@ -298,7 +303,8 @@ export function readJournal(runId: string, root?: string): LoadedJournal | null 
       const batchId = name.slice(0, -5);
       let parsed: NormalizedFinding[] = [];
       try {
-        parsed = JSON.parse(readFileSync(join(batchDir, name), "utf8")) as NormalizedFinding[];
+        // Legacy v1 batch files are upgraded in memory only; ids/fingerprints are preserved.
+        parsed = upgradeFindingList(JSON.parse(readFileSync(join(batchDir, name), "utf8")));
       } catch {
         continue;
       }
@@ -333,17 +339,36 @@ export interface ResumeCompatibility {
   compatible: boolean;
   reasons: string[];
   completedBatchIds: string[];
+  snapshotChanged: boolean;
 }
 
-/** Resume is only allowed for the same commit, profile and rule/tool fingerprint. */
-export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFingerprint): ResumeCompatibility {
+/**
+ * Resume is allowed for the same commit, profile and rule/tool fingerprint.
+ * With `allowSnapshotDrift`, working-tree content changes are allowed: whole-tree
+ * scanner batches rerun and AI stages are reused only when their file hashes
+ * match the current files. Non-content drift (rules/tools/config/prompt/DB)
+ * still invalidates the whole resume.
+ */
+export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFingerprint, options: { allowSnapshotDrift?: boolean } = {}): ResumeCompatibility {
   const reasons: string[] = [];
   const saved = journal.meta.fingerprint;
   if (journal.meta.commitSha !== current.commitSha) {
     reasons.push(`commit changed: journal ${journal.meta.commitSha ?? "none"} vs current ${current.commitSha ?? "none"}`);
   }
   if (saved.ruleCatalog !== current.ruleCatalog) reasons.push("rule catalog fingerprint changed");
-  if (saved.profile !== current.profile) reasons.push(`profile changed: ${saved.profile} vs ${current.profile}`);
+  if (saved.profile !== current.profile) reasons.push(`profile changed: ${saved.profile} vs current ${current.profile}`);
+  if ((saved.configHash ?? null) !== (current.configHash ?? null)) reasons.push("scan configuration fingerprint changed");
+  const snapshotChanged = (saved.snapshotId ?? null) !== (current.snapshotId ?? null);
+  if (snapshotChanged) {
+    const message = `workspace snapshot changed: journal ${saved.snapshotId ? saved.snapshotId.slice(0, 12) : "none"} vs current ${current.snapshotId ? current.snapshotId.slice(0, 12) : "none"}`;
+    if (!options.allowSnapshotDrift) reasons.push(message);
+  }
+  if ((saved.aiPromptVersion ?? null) !== (current.aiPromptVersion ?? null)) reasons.push("AI prompt/context version changed");
+  const savedDb = saved.databaseRevisions ?? {};
+  const currentDb = current.databaseRevisions ?? {};
+  for (const key of new Set([...Object.keys(savedDb), ...Object.keys(currentDb)])) {
+    if ((savedDb[key] ?? null) !== (currentDb[key] ?? null)) reasons.push(`dependency database revision changed for ${key}`);
+  }
 
   for (const [tool, version] of Object.entries(current.toolVersions)) {
     if ((saved.toolVersions?.[tool] ?? null) !== version) {
@@ -353,6 +378,7 @@ export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFi
   return {
     compatible: reasons.length === 0,
     reasons,
+    snapshotChanged,
     completedBatchIds: Object.values(journal.batches)
       .filter((batch) => batch.status === "completed")
       .map((batch) => batch.id),

@@ -10,9 +10,16 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import type { EvidenceConfidence, NormalizedFinding, ToolProvenance } from "./types.ts";
+import type {
+  EvidenceConfidence,
+  FindingPackageIdentity,
+  FindingSourceProvenance,
+  NormalizedFinding,
+  ToolProvenance,
+} from "./types.ts";
+import { ENGINE_CONTENT_POLICY, getContentPolicy } from "./license-policy.ts";
 
 export function fingerprintOf(...parts: Array<string | number | null | undefined>): string {
   const material = parts.map((part) => (part === null || part === undefined ? "" : String(part))).join("\u0000");
@@ -20,17 +27,31 @@ export function fingerprintOf(...parts: Array<string | number | null | undefined
 }
 
 /** Convert a scanner path to a repo-relative POSIX path, or null when outside the root. */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 export function toRelativePath(targetDir: string, filePath: string): string | null {
   if (!filePath) return null;
   const root = resolve(targetDir);
   const absolute = resolve(root, filePath);
-  const rel = relative(root, absolute);
-  if (!rel || rel.startsWith("..") || rel.includes(`..${sep}`)) {
-    // Paths already reported relative to the root are kept as-is only when safe.
-    if (!filePath.startsWith("/") && !filePath.includes("..")) return filePath.split(sep).join("/");
-    return null;
-  }
-  return rel.split(sep).join("/");
+  const check = (base: string, candidate: string): string | null => {
+    const rel = relative(base, candidate);
+    if (!rel || rel.startsWith("..") || rel.includes(`..${sep}`)) return null;
+    return rel.split(sep).join("/");
+  };
+  const direct = check(root, absolute);
+  if (direct) return direct;
+  // macOS /var -> /private/var and similar symlinked roots: compare canonical paths.
+  const canonical = check(canonicalPath(root), canonicalPath(absolute));
+  if (canonical) return canonical;
+  // Paths already reported relative to the root are kept as-is only when safe.
+  if (!filePath.startsWith("/") && !filePath.includes("..")) return filePath.split(sep).join("/");
+  return null;
 }
 
 const SECRET_VALUE_PATTERNS = [
@@ -116,6 +137,21 @@ export function collectCwes(...sources: unknown[]): string[] {
   return [...found].sort();
 }
 
+function sourceProvenanceFor(tool: string): FindingSourceProvenance | null {
+  const contentId = tool === "codrevia-native"
+    ? "codrevia-native"
+    : ENGINE_CONTENT_POLICY[tool]?.rules ?? null;
+  if (!contentId) return null;
+  const record = getContentPolicy(contentId);
+  if (!record) return null;
+  return {
+    contentId: record.id,
+    license: record.license,
+    classification: record.classification,
+    sourceUrl: record.sourceUrl,
+  };
+}
+
 export function buildFinding(input: {
   source: NormalizedFinding["source"];
   tool: string;
@@ -140,6 +176,21 @@ export function buildFinding(input: {
   /** False when the scanner already redacted its own evidence (secrets). */
   readSourceEvidence?: boolean;
   evidenceOverride?: string | null;
+  // Schema v2 additive inputs.
+  engineId?: string | null;
+  originalRuleId?: string | null;
+  originalSeverity?: string | null;
+  originalConfidence?: string | null;
+  owasp?: string[];
+  capec?: string[];
+  attack?: string[];
+  ghsa?: string[];
+  affectedRanges?: string[];
+  detectionMethod?: string | null;
+  sourceProvenance?: FindingSourceProvenance | null;
+  packageIdentity?: FindingPackageIdentity | null;
+  correlationKey?: string | null;
+  kev?: NormalizedFinding["kev"];
 }): NormalizedFinding | null {
   const relPath = toRelativePath(input.targetDir, input.file);
   if (!relPath) return null;
@@ -156,6 +207,8 @@ export function buildFinding(input: {
     toolRuleId: input.toolRuleId,
     raw: input.raw ?? null,
   };
+  const endLine = input.endLine && input.endLine >= line ? input.endLine : undefined;
+  const cleanList = (values: string[] | undefined): string[] => [...new Set((values ?? []).map(String).filter(Boolean))];
   return {
     id: fingerprint,
     fingerprint,
@@ -164,7 +217,7 @@ export function buildFinding(input: {
     provenance: [provenance],
     file: relPath,
     line,
-    endLine: input.endLine && input.endLine >= line ? input.endLine : undefined,
+    endLine,
     severity: input.severity,
     confidence: input.confidence ?? "medium",
     cwe: input.cwe ?? [],
@@ -176,7 +229,31 @@ export function buildFinding(input: {
     remediation: input.remediation ?? null,
     references: (input.references ?? []).slice(0, 10),
     validation: sourceEvidence.validation,
+    schemaVersion: 2,
+    engineId: input.engineId ?? input.tool,
+    engineVersion: input.toolVersion,
+    originalRuleId: input.originalRuleId ?? input.toolRuleId,
+    originalSeverity: input.originalSeverity ?? null,
+    originalConfidence: input.originalConfidence ?? null,
+    owasp: cleanList(input.owasp),
+    capec: cleanList(input.capec),
+    attack: cleanList(input.attack),
+    ghsa: cleanList(input.ghsa),
+    affectedRanges: cleanList(input.affectedRanges),
+    detectionMethod: input.detectionMethod ?? null,
+    sourceProvenance: input.sourceProvenance ?? sourceProvenanceFor(input.tool),
     package: input.package ?? null,
+    packageIdentity: input.packageIdentity ?? (input.package
+      ? {
+          ecosystem: input.package.ecosystem ?? null,
+          name: input.package.name,
+          version: input.package.version,
+          purl: input.package.purl ?? null,
+        }
+      : null),
+    correlationKey: input.correlationKey ?? null,
+    evidenceRef: { file: relPath, line, ...(endLine ? { endLine } : {}) },
+    kev: input.kev ?? null,
   };
 }
 

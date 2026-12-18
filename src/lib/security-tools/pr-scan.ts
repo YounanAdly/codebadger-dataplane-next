@@ -21,7 +21,7 @@ export interface PrScanOptions {
 }
 
 export interface PrScanSummary {
-  schema: "codrevia.scan-pr.v1";
+  schema: "codrevia.scan-pr.v2";
   base: string;
   head: string;
   changedFiles: number;
@@ -68,11 +68,28 @@ export async function runPrScan(options: PrScanOptions): Promise<PrScanSummary> 
     const baseFindings = await scanSide(baseSha, file);
     const baseKeys = new Set(baseFindings.map((entry) => entry.key));
     const headKeys = new Set(headFindings.map((entry) => entry.key));
+    const legacyCompat = (finding: any) => ({
+      ...finding,
+      file,
+      schemaVersion: 2,
+      engineId: "codrevia-native",
+      engineVersion: null,
+      originalRuleId: finding.scannerRuleId ?? null,
+      originalSeverity: finding.severity ?? null,
+      originalConfidence: finding.confidence ?? null,
+      detectionMethod: finding.detectionMethod ?? "deterministic-pattern",
+      sourceProvenance: {
+        contentId: "codrevia-native",
+        license: "Codrevia proprietary/internal",
+        classification: "internal-approved",
+        sourceUrl: null,
+      },
+    });
     for (const entry of headFindings) {
       if (baseKeys.has(entry.key)) preExisting += 1;
-      else introduced.push({ ...entry.finding, file });
+      else introduced.push(legacyCompat(entry.finding));
     }
-    for (const entry of baseFindings) if (!headKeys.has(entry.key)) fixed.push({ ...entry.finding, file });
+    for (const entry of baseFindings) if (!headKeys.has(entry.key)) fixed.push(legacyCompat(entry.finding));
     perFile.push({
       file,
       introduced: headFindings.filter((entry) => !baseKeys.has(entry.key)).length,
@@ -81,7 +98,7 @@ export async function runPrScan(options: PrScanOptions): Promise<PrScanSummary> 
   }
 
   return {
-    schema: "codrevia.scan-pr.v1",
+    schema: "codrevia.scan-pr.v2",
     base: baseSha,
     head: headSha,
     changedFiles: changedFiles.length,

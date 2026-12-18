@@ -144,3 +144,82 @@ test("existing scanner output is identical before and after the additions", () =
     .sort();
   assert.deepEqual(composite, existing);
 });
+
+// ── JWT repair regression: flags real verify calls only ────────────────────
+
+test("flags jsonwebtoken.verify without audience/issuer", () => {
+  const { additional } = scan(
+    "src/auth.js",
+    `const jwt = require("jsonwebtoken");\nfunction verify(token) {\n  return jwt.verify(token, process.env.JWT_SECRET);\n}\n`,
+  );
+  assert.deepEqual(ids(additional), ["sec-add-jwt-verify-missing-audience-issuer"]);
+});
+
+test("flags destructured verify imported from jsonwebtoken", () => {
+  const { additional } = scan(
+    "src/auth.js",
+    `const { verify } = require("jsonwebtoken");\nfunction check(token) {\n  return verify(token, key, { algorithms: ["RS256"] });\n}\n`,
+  );
+  assert.deepEqual(ids(additional), ["sec-add-jwt-verify-missing-audience-issuer"]);
+});
+
+test("flags destructured alias from jose", () => {
+  const { additional } = scan(
+    "src/auth.ts",
+    `import { jwtVerify as verifyJwt } from "jose";\nasync function check(token) {\n  return verifyJwt(token, key);\n}\n`,
+  );
+  assert.deepEqual(ids(additional), ["sec-add-jwt-verify-missing-audience-issuer"]);
+});
+
+test("does not flag jwt.decode as a verifier", () => {
+  const { additional } = scan(
+    "src/auth.js",
+    `const jwt = require("jsonwebtoken");\nfunction read(token) {\n  return jwt.decode(token);\n}\n`,
+  );
+  assert.deepEqual(ids(additional), []);
+});
+
+test("does not flag verify when audience and issuer are in a visible options declaration", () => {
+  const { additional } = scan(
+    "src/auth.js",
+    `const jwt = require("jsonwebtoken");\nconst verifyOptions = { algorithms: ["RS256"], audience: "api", issuer: "https://issuer.example" };\nfunction check(token) {\n  return jwt.verify(token, key, verifyOptions);\n}\n`,
+  );
+  assert.deepEqual(ids(additional), []);
+});
+
+test("flags verify when only one of audience/issuer is bound", () => {
+  const { additional } = scan(
+    "src/auth.ts",
+    `import jwt from "jsonwebtoken";\nexport const check = (token: string) => jwt.verify(token, key, { audience: "api" });\n`,
+  );
+  assert.deepEqual(ids(additional), ["sec-add-jwt-verify-missing-audience-issuer"]);
+});
+
+test("flags PyJWT decode without audience/issuer", () => {
+  const { additional } = scan(
+    "app/auth.py",
+    `import jwt\ndef check(token):\n    return jwt.decode(token, key, algorithms=["HS256"])\n`,
+  );
+  assert.deepEqual(ids(additional), ["sec-add-jwt-verify-missing-audience-issuer"]);
+});
+
+test("does not flag PyJWT decode with audience and issuer", () => {
+  const { additional } = scan(
+    "app/auth.py",
+    `import jwt\ndef check(token):\n    return jwt.decode(token, key, algorithms=["HS256"], audience="api", issuer="https://issuer.example")\n`,
+  );
+  assert.deepEqual(ids(additional), []);
+});
+
+test("JWT rule ignores C# and test/fixture paths", () => {
+  const csharp = scan(
+    "src/Auth.cs",
+    `var handler = new JwtSecurityTokenHandler();\nvar principal = handler.ValidateToken(token, parameters, out var validated);\n`,
+  );
+  assert.deepEqual(ids(csharp.additional), []);
+  const fixture = scan(
+    "tests/fixtures/auth.js",
+    `const jwt = require("jsonwebtoken");\njwt.verify(token, key);\n`,
+  );
+  assert.deepEqual(ids(fixture.additional), []);
+});

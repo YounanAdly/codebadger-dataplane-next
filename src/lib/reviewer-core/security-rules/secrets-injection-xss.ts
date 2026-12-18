@@ -889,14 +889,26 @@ export const INJECTION_RULES = defineSecurityRules([
     filePattern: DOTNET_FILES,
     skipTests: true,
     ruleRef: "CWE-78 · OWASP A05:2025 · .github/instructions/dotnet/security.instructions.md",
-    description: "Spawning `Process.Start` with `cmd.exe /c` / `/bin/sh -c` and interpolated arguments or `UseShellExecute = true` allows shell command injection.",
+    description: "Spawning `Process.Start` with `cmd.exe /c` / `/bin/sh -c` and dynamic arguments, request-controlled executable input, or `UseShellExecute = true` with dynamic `FileName`/`Arguments` allows shell command injection.",
     remediation: "Set `UseShellExecute = false`, pass a fixed executable in `FileName`, and populate `ProcessStartInfo.ArgumentList.Add(arg)` individually.",
-    falsePositiveNotes: "Targets interpolated shell invocation (`cmd.exe /c`, `/bin/sh -c`) or `UseShellExecute = true` with dynamic args.",
-    match: ({ content }) => {
-      const m = content.match(
-        /(?:Process\.Start\s*\([^)]*(?:cmd(?:\.exe)?|\/bin\/(?:ba)?sh)[^)]*(?:\$"|\+\s*[A-Za-z_])|\bUseShellExecute\s*=\s*true\b)/i
+    falsePositiveNotes: "A bare `UseShellExecute = true` on a fixed executable without dynamic arguments is not reported; flags shell interpolation, request-controlled executable input, and shell execution with dynamic `FileName`/`Arguments`.",
+    match: (ctx) => {
+      const { content } = ctx;
+      const shell = content.match(
+        /Process\.Start\s*\([^)]*(?:cmd(?:\.exe)?|\/bin\/(?:ba)?sh)[^)]*(?:\$"|\+\s*(?!")[A-Za-z_])/i
       );
-      return m ? { hit: m[0].slice(0, 100) } : null;
+      if (shell) return { hit: shell[0].slice(0, 100) };
+      const dynamicStart = content.match(
+        /Process\.Start\s*\([^)]*(?:Request\.(?:Query|Form|Body|RouteValues)|HttpContext\.Request\.(?:Query|Form|Body|RouteValues))/i
+      );
+      if (dynamicStart) return { hit: dynamicStart[0].slice(0, 100) };
+      if (/\bUseShellExecute\s*=\s*true\b/i.test(content)) {
+        const nearby = windowText(ctx, 4, 4);
+        if (/(?:FileName|Arguments)\s*=\s*[^;\n]*(?:\$"|\+\s*(?!")[A-Za-z_]|Request\.|HttpContext\.Request\.)/i.test(nearby)) {
+          return { hit: "UseShellExecute = true with dynamic FileName/Arguments" };
+        }
+      }
+      return null;
     },
   },
   {
