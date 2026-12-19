@@ -127,6 +127,64 @@ export interface NormalizedFinding {
   evidenceRef?: { file: string; line: number; endLine?: number } | null;
   /** CISA KEV enrichment: membership only, never proof of exploitability. */
   kev?: FindingKevStatus | null;
+  // ── Deep security analysis additive fields ──
+  /** Deterministic dataflow or AI-proposed source-to-sink analysis metadata. */
+  analysis?: FindingAnalysis;
+  /** Distinct origin locations retained when multiple findings correlate. */
+  relatedLocations?: FindingRelatedLocation[];
+  /** AI investigation assessment metadata (never erases local findings). */
+  aiAssessment?: FindingAiAssessment | null;
+  /** NuGet dependency reachability metadata (lexical source-reference only). */
+  dependencyContext?: FindingDependencyContext | null;
+}
+
+export interface FindingAnalysisStep {
+  kind: string;
+  file: string;
+  line: number;
+  method: string;
+  evidence: string;
+}
+
+export interface FindingAnalysis {
+  engine: string;
+  status: string;
+  endpoint: string | null;
+  endpoints?: string[];
+  path: FindingAnalysisStep[];
+  paths?: FindingAnalysisStep[][];
+  guards: FindingAnalysisStep[];
+  sanitizers: FindingAnalysisStep[];
+  limitations: string[];
+  partial?: boolean;
+}
+
+export interface FindingRelatedLocation {
+  file: string;
+  line: number;
+  endLine?: number;
+  source?: string;
+  toolRuleId?: string | null;
+  role?: "dataflow" | "scanner" | string;
+}
+
+export interface FindingAiAssessment {
+  status: string;
+  reason: string;
+  supportingEvidence: string[];
+  contradictingEvidence: string[];
+}
+
+export interface FindingDependencyContext {
+  declared: boolean;
+  packageName: string;
+  installedVersion: string | null;
+  relationship: string;
+  sourceReferenceFound: boolean;
+  reachability: "source-reference-found" | "declared-only" | "unknown";
+  exploitability: "not-demonstrated";
+  evidence: unknown[];
+  unresolvedReason: string | null;
 }
 
 export interface ScannerResult {
@@ -243,6 +301,10 @@ export interface ScanFingerprint {
   databaseRevisions?: Record<string, string | null>;
   /** AI prompt/context methodology version recorded for cache compatibility. */
   aiPromptVersion?: string | null;
+  /** Fingerprint of the source-derived semantic project graph. */
+  semanticGraphFingerprint?: string | null;
+  /** Fingerprint of the parsed NuGet dependency graph. */
+  dependencyGraphFingerprint?: string | null;
 }
 
 export type CoverageStatus =
@@ -358,5 +420,17 @@ export interface ScanRunSummary {
       cachePath: string | null;
       error: string | null;
     };
+  };
+  /** Source-derived semantic project graph (no Roslyn / .NET SDK required). */
+  semanticGraph?: import("./semantic-graph.ts").SemanticGraph;
+  /** Deterministic cross-file dataflow findings and guarded assessments. */
+  dataflow?: import("./taint-analysis.ts").DataflowResult;
+  /** Parsed NuGet dependency graph and lexical source-reference reachability. */
+  dependencyGraph?: import("./nuget.ts").NuGetDependencyGraph;
+  /** Bounded multi-stage AI investigator artifacts (when AI ran). */
+  investigator?: {
+    hypotheses: Array<Record<string, unknown>>;
+    contextRetrievals: Array<Record<string, unknown>>;
+    investigations: Array<Record<string, unknown>>;
   };
 }

@@ -1,0 +1,400 @@
+{
+  "schema": "codrevia.deep-security-benchmark.v1",
+  "generatedAt": "2026-12-19T21:56:00.179Z",
+  "fixture": {
+    "path": "benchmarks/synthetic/deep-dotnet",
+    "expectedVulnerabilities": 10,
+    "guardedCases": 5,
+    "projects": 2,
+    "types": 16,
+    "methods": 35,
+    "endpoints": 17
+  },
+  "detector": {
+    "nativeFindings": 6,
+    "dataflowFindings": 10,
+    "totalCorrelatedFindings": 10,
+    "dataflowStats": {
+      "filesAnalyzed": 17,
+      "methodsAnalyzed": 35,
+      "endpointsAnalyzed": 17,
+      "sinksSeen": 8,
+      "pathsConfirmed": 6,
+      "guardsRecorded": 11,
+      "unresolvedCalls": 0
+    },
+    "graphStats": {
+      "files": 22,
+      "projects": 2,
+      "solutions": 1,
+      "types": 16,
+      "methods": 35,
+      "endpoints": 17,
+      "relationships": 88,
+      "resolvedRelationships": 72,
+      "unresolvedRelationships": 16,
+      "authorizationControls": 10
+    }
+  },
+  "metrics": {
+    "tp": 10,
+    "fp": 0,
+    "fn": 0,
+    "precision": 1,
+    "recall": 1,
+    "pathAccuracy": 1,
+    "statusAccuracy": 1,
+    "guardRecognitionAccuracy": 1,
+    "relationshipAccuracy": 1,
+    "crossProjectRelationshipAccuracy": 1,
+    "evidenceAccuracy": 1,
+    "coverageCompleteness": 1,
+    "layerEquationOk": true
+  },
+  "vulnerabilities": [
+    {
+      "id": "cross-project-sql-injection",
+      "category": "SQL Injection",
+      "cwe": "CWE-89",
+      "file": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "findingLine": 13,
+      "ruleIds": [
+        "sec-dataflow-dotnet-sql-injection"
+      ],
+      "status": "strong-evidence",
+      "statusExpected": true,
+      "crossFile": true,
+      "pathAccurate": true,
+      "sinkLine": 13
+    },
+    {
+      "id": "cross-file-ssrf",
+      "category": "SSRF",
+      "cwe": "CWE-918",
+      "file": "src/Deep.Core/Services/IntegrationService.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Core/Services/IntegrationService.cs",
+      "findingLine": 11,
+      "ruleIds": [
+        "sec-dataflow-dotnet-ssrf"
+      ],
+      "status": "strong-evidence",
+      "statusExpected": true,
+      "crossFile": true,
+      "pathAccurate": true,
+      "sinkLine": 11
+    },
+    {
+      "id": "cross-file-path-traversal",
+      "category": "Path Traversal",
+      "cwe": "CWE-22",
+      "file": "src/Deep.Core/Services/IntegrationService.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Core/Services/IntegrationService.cs",
+      "findingLine": 13,
+      "ruleIds": [
+        "sec-dataflow-dotnet-path-traversal"
+      ],
+      "status": "strong-evidence",
+      "statusExpected": true,
+      "crossFile": true,
+      "pathAccurate": true,
+      "sinkLine": 13
+    },
+    {
+      "id": "cross-file-command-injection",
+      "category": "Command Injection",
+      "cwe": "CWE-78",
+      "file": "src/Deep.Core/Services/DiagnosticsService.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Core/Services/DiagnosticsService.cs",
+      "findingLine": 9,
+      "ruleIds": [
+        "sec-injection-dotnet-process-shell"
+      ],
+      "status": "strong-evidence",
+      "statusExpected": true,
+      "crossFile": true,
+      "pathAccurate": true,
+      "sinkLine": 9
+    },
+    {
+      "id": "cross-file-deserialization",
+      "category": "Unsafe Deserialization",
+      "cwe": "CWE-502",
+      "file": "src/Deep.Core/Services/IntegrationService.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Core/Services/IntegrationService.cs",
+      "findingLine": 17,
+      "ruleIds": [
+        "sec-deser-php-java-dotnet-ruby"
+      ],
+      "status": "strong-evidence",
+      "statusExpected": true,
+      "crossFile": true,
+      "pathAccurate": true,
+      "sinkLine": 17
+    },
+    {
+      "id": "broken-function-authorization",
+      "category": "Broken Function Level Authorization",
+      "cwe": "CWE-862",
+      "file": "src/Deep.Api/Controllers/AdminController.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Api/Controllers/AdminController.cs",
+      "findingLine": 15,
+      "ruleIds": [
+        "sec-authz-permit-all-sensitive"
+      ],
+      "status": "confirmed",
+      "statusExpected": true,
+      "crossFile": false,
+      "pathAccurate": false,
+      "sinkLine": 15
+    },
+    {
+      "id": "idor-tenant-query",
+      "category": "IDOR/Tenant Isolation",
+      "cwe": "CWE-639",
+      "file": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Api/Controllers/OrdersController.cs",
+      "findingLine": 23,
+      "ruleIds": [
+        "sec-authz-dotnet-client-supplied-tenant-id"
+      ],
+      "status": "needs-manual-verification",
+      "statusExpected": true,
+      "crossFile": true,
+      "pathAccurate": true,
+      "sinkLine": 23
+    },
+    {
+      "id": "file-upload-path",
+      "category": "Unsafe File Upload",
+      "cwe": "CWE-434",
+      "file": "src/Deep.Api/Controllers/UploadsController.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Api/Controllers/UploadsController.cs",
+      "findingLine": 15,
+      "ruleIds": [
+        "sec-fileupload-dotnet-client-filename"
+      ],
+      "status": "potential",
+      "statusExpected": true,
+      "crossFile": false,
+      "pathAccurate": false,
+      "sinkLine": 15
+    },
+    {
+      "id": "raw-html-output",
+      "category": "XSS",
+      "cwe": "CWE-79",
+      "file": "src/Deep.Api/Controllers/UploadsController.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Api/Controllers/UploadsController.cs",
+      "findingLine": 24,
+      "ruleIds": [
+        "sec-xss-dotnet-html-raw"
+      ],
+      "status": "potential",
+      "statusExpected": true,
+      "crossFile": false,
+      "pathAccurate": false,
+      "sinkLine": 24
+    },
+    {
+      "id": "open-redirect",
+      "category": "Open Redirect",
+      "cwe": "CWE-601",
+      "file": "src/Deep.Api/Controllers/DiagnosticsController.cs",
+      "detected": true,
+      "findingFile": "src/Deep.Api/Controllers/DiagnosticsController.cs",
+      "findingLine": 22,
+      "ruleIds": [
+        "sec-dataflow-dotnet-open-redirect"
+      ],
+      "status": "potential",
+      "statusExpected": true,
+      "crossFile": false,
+      "pathAccurate": false,
+      "sinkLine": 22
+    }
+  ],
+  "unexpectedFindings": [],
+  "guardedCases": [
+    {
+      "id": "guarded-sql-parameterized",
+      "category": "SQL Injection",
+      "file": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "guardRecognised": true,
+      "guardEvidence": "parameterized SQL (@parameter / interpolated API / SqlParameter)",
+      "falsePositiveOnGuardedFile": false
+    },
+    {
+      "id": "guarded-ssrf-allowlist",
+      "category": "SSRF",
+      "file": "src/Deep.Core/Services/SecureService.cs",
+      "guardRecognised": true,
+      "guardEvidence": "request target replaced by allowlist-approved Uri",
+      "falsePositiveOnGuardedFile": false
+    },
+    {
+      "id": "guarded-path-prefix",
+      "category": "Path Traversal",
+      "file": "src/Deep.Core/Services/SecureService.cs",
+      "guardRecognised": true,
+      "guardEvidence": "Path.GetFileName or resolved prefix check present",
+      "falsePositiveOnGuardedFile": false
+    },
+    {
+      "id": "guarded-command-argument-list",
+      "category": "Command Injection",
+      "file": "src/Deep.Core/Services/SecureService.cs",
+      "guardRecognised": true,
+      "guardEvidence": "Process.Start uses an argument object/list instead of a shell string",
+      "falsePositiveOnGuardedFile": false
+    },
+    {
+      "id": "guarded-ownership-check",
+      "category": "IDOR/Tenant Isolation",
+      "file": "src/Deep.Api/Controllers/SecureController.cs",
+      "guardRecognised": true,
+      "guardEvidence": "identity claim lookup compared with request identity and rejected with Forbid/Unauthorized/NotFound",
+      "falsePositiveOnGuardedFile": false
+    }
+  ],
+  "relationships": [
+    {
+      "from": "src/Deep.Api/Deep.Api.csproj",
+      "to": "src/Deep.Core/Deep.Core.csproj",
+      "type": "project-reference",
+      "crossProject": true,
+      "found": true,
+      "evidence": "<ProjectReference Include=\"../Deep.Core/Deep.Core.csproj\" />"
+    },
+    {
+      "from": "src/Deep.Api/Controllers/OrdersController.cs",
+      "to": "src/Deep.Api/Controllers/OrdersController.cs",
+      "type": "endpoint",
+      "crossProject": false,
+      "found": true,
+      "evidence": [
+        "POST api/orders",
+        "GET api/orders"
+      ]
+    },
+    {
+      "from": "src/Deep.Api/Controllers/OrdersController.cs",
+      "to": "src/Deep.Core/Services/OrderService.cs",
+      "type": "endpoint-to-service",
+      "crossProject": true,
+      "found": true,
+      "evidence": "await _orders.CreateAsync(dto);"
+    },
+    {
+      "from": "src/Deep.Core/Services/OrderService.cs",
+      "to": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "type": "service-to-repository",
+      "crossProject": false,
+      "found": true,
+      "evidence": "public Task CreateAsync(OrderDto dto) => _repository.SaveRawAsync(dto);"
+    },
+    {
+      "from": "src/Deep.Api/Controllers/IntegrationsController.cs",
+      "to": "src/Deep.Core/Services/IntegrationService.cs",
+      "type": "endpoint-to-service",
+      "crossProject": true,
+      "found": true,
+      "evidence": "var body = await _integrations.FetchAsync(url);"
+    },
+    {
+      "from": "src/Deep.Api/Controllers/OrdersController.cs",
+      "to": "src/Deep.Core/Contracts/OrderDto.cs",
+      "type": "binds-dto",
+      "crossProject": true,
+      "found": true,
+      "evidence": "method Create parameter dto references OrderDto"
+    },
+    {
+      "from": "src/Deep.Core/Services/OrderService.cs",
+      "to": "src/Deep.Core/Contracts/OrderDto.cs",
+      "type": "uses-type",
+      "crossProject": false,
+      "found": true,
+      "evidence": "method CreateAsync parameter dto references OrderDto"
+    }
+  ],
+  "dependencyResults": [
+    {
+      "name": "Newtonsoft.Json",
+      "version": "12.0.3",
+      "versionSource": "central",
+      "relationship": "direct",
+      "found": true,
+      "actualVersionSource": "central",
+      "reachability": "source-reference-found"
+    },
+    {
+      "name": "Serilog",
+      "version": "2.12.0",
+      "versionSource": "explicit",
+      "relationship": "direct",
+      "found": true,
+      "actualVersionSource": "explicit",
+      "reachability": "source-reference-found"
+    },
+    {
+      "name": "Microsoft.Data.SqlClient",
+      "version": "5.1.0",
+      "versionSource": "explicit",
+      "relationship": "direct",
+      "found": true,
+      "actualVersionSource": "explicit",
+      "reachability": "declared-only"
+    }
+  ],
+  "dependencyGraphStats": {
+    "projects": 2,
+    "packageReferences": 3,
+    "distinctPackages": 3,
+    "directPackages": 3,
+    "transitivePackages": 0,
+    "packagesWithSourceReference": 2,
+    "unresolved": 0,
+    "targetFrameworks": [
+      "net8.0"
+    ]
+  },
+  "fabricatedResolvedRelationships": 0,
+  "limitations": [
+    "semantic project graph: 88 relationship(s), 72 resolved, 16 unresolved (kept explicit)",
+    "deterministic dataflow: 10 evidence-backed finding(s), 6 guarded path assessment(s); no runtime proof",
+    "engine selection: none → external scanners disabled for this run",
+    "concurrency: only 0.1 GB RAM free; scanners run one at a time",
+    "no external engines selected; native checks only",
+    "deterministic guard reconciliation suppressed 2 raw scanner finding(s) on guarded paths (retained as not-exploitable dataflow assessments)",
+    "AI validation used a fake transport: it proves stage wiring, bounded context retrieval and request accounting, not real model reasoning or live provider accuracy."
+  ],
+  "performance": {
+    "durationMs": 147.518,
+    "cpuUserMs": 171.921,
+    "cpuSystemMs": 14.18,
+    "rssDeltaBytes": 23691264,
+    "heapUsedDeltaBytes": 6480912
+  },
+  "aiValidation": {
+    "mode": "fake-transport",
+    "realModelReasoningMeasured": false,
+    "requestCount": 7,
+    "tokensReported": 550,
+    "tokenNote": "Fake transport reports synthetic usage; this is request-accounting evidence only.",
+    "hypotheses": 4,
+    "contextRetrievals": 1,
+    "investigations": 3,
+    "assessmentAnnotatedFindings": 1,
+    "aiScanStatus": "completed"
+  }
+}

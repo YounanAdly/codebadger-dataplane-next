@@ -1,0 +1,262 @@
+{
+  "schema": "codrevia.deep-security-expectations.v1",
+  "description": "Codrevia-owned synthetic multi-project .NET benchmark. Expectations are hand-written from fixture design and independent of detection logic. No customer source or real secrets.",
+  "vulnerableRoot": "src",
+  "vulnerabilities": [
+    {
+      "id": "cross-project-sql-injection",
+      "category": "SQL Injection",
+      "cwe": "CWE-89",
+      "file": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "ruleId": "sec-dataflow-dotnet-sqli-or-raw",
+      "crossFile": true,
+      "pathFiles": [
+        "src/Deep.Api/Controllers/OrdersController.cs",
+        "src/Deep.Core/Services/OrderService.cs",
+        "src/Deep.Core/Repositories/OrderRepository.cs"
+      ],
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "cross-file-ssrf",
+      "category": "SSRF",
+      "cwe": "CWE-918",
+      "file": "src/Deep.Core/Services/IntegrationService.cs",
+      "ruleId": "sec-dataflow-dotnet-ssrf-or-native",
+      "crossFile": true,
+      "pathFiles": [
+        "src/Deep.Api/Controllers/IntegrationsController.cs",
+        "src/Deep.Core/Services/IntegrationService.cs"
+      ],
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "cross-file-path-traversal",
+      "category": "Path Traversal",
+      "cwe": "CWE-22",
+      "file": "src/Deep.Core/Services/IntegrationService.cs",
+      "ruleId": "sec-dataflow-dotnet-path-traversal",
+      "crossFile": true,
+      "pathFiles": [
+        "src/Deep.Api/Controllers/IntegrationsController.cs",
+        "src/Deep.Core/Services/IntegrationService.cs"
+      ],
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "cross-file-command-injection",
+      "category": "Command Injection",
+      "cwe": "CWE-78",
+      "file": "src/Deep.Core/Services/DiagnosticsService.cs",
+      "ruleId": "sec-dataflow-dotnet-command-injection",
+      "crossFile": true,
+      "pathFiles": [
+        "src/Deep.Api/Controllers/DiagnosticsController.cs",
+        "src/Deep.Core/Services/DiagnosticsService.cs"
+      ],
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "cross-file-deserialization",
+      "category": "Unsafe Deserialization",
+      "cwe": "CWE-502",
+      "file": "src/Deep.Core/Services/IntegrationService.cs",
+      "ruleId": "sec-dataflow-dotnet-deserialization",
+      "crossFile": true,
+      "pathFiles": [
+        "src/Deep.Api/Controllers/IntegrationsController.cs",
+        "src/Deep.Core/Services/IntegrationService.cs"
+      ],
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "broken-function-authorization",
+      "category": "Broken Function Level Authorization",
+      "cwe": "CWE-862",
+      "file": "src/Deep.Api/Controllers/AdminController.cs",
+      "ruleId": "sec-dataflow-dotnet-broken-function-auth",
+      "crossFile": false,
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence"
+      ]
+    },
+    {
+      "id": "idor-tenant-query",
+      "category": "IDOR/Tenant Isolation",
+      "cwe": "CWE-639",
+      "file": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "ruleId": "sec-dataflow-dotnet-idor-tenant",
+      "crossFile": true,
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "needs-manual-verification"
+      ],
+      "pathFiles": [
+        "src/Deep.Api/Controllers/OrdersController.cs",
+        "src/Deep.Core/Services/OrderService.cs",
+        "src/Deep.Core/Repositories/OrderRepository.cs"
+      ]
+    },
+    {
+      "id": "file-upload-path",
+      "category": "Unsafe File Upload",
+      "cwe": "CWE-434",
+      "file": "src/Deep.Api/Controllers/UploadsController.cs",
+      "ruleId": "sec-dataflow-dotnet-file-upload-path",
+      "crossFile": false,
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "raw-html-output",
+      "category": "XSS",
+      "cwe": "CWE-79",
+      "file": "src/Deep.Api/Controllers/UploadsController.cs",
+      "ruleId": "sec-dataflow-dotnet-xss",
+      "crossFile": false,
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    },
+    {
+      "id": "open-redirect",
+      "category": "Open Redirect",
+      "cwe": "CWE-601",
+      "file": "src/Deep.Api/Controllers/DiagnosticsController.cs",
+      "ruleId": "sec-dataflow-dotnet-open-redirect",
+      "crossFile": false,
+      "expectedStatus": [
+        "confirmed",
+        "strong-evidence",
+        "potential"
+      ]
+    }
+  ],
+  "guardedCases": [
+    {
+      "id": "guarded-sql-parameterized",
+      "category": "SQL Injection",
+      "file": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "expectedGuard": "parameterized SQL"
+    },
+    {
+      "id": "guarded-ssrf-allowlist",
+      "category": "SSRF",
+      "file": "src/Deep.Core/Services/SecureService.cs",
+      "expectedGuard": "allowlist"
+    },
+    {
+      "id": "guarded-path-prefix",
+      "category": "Path Traversal",
+      "file": "src/Deep.Core/Services/SecureService.cs",
+      "expectedGuard": "path prefix"
+    },
+    {
+      "id": "guarded-command-argument-list",
+      "category": "Command Injection",
+      "file": "src/Deep.Core/Services/SecureService.cs",
+      "expectedGuard": "argument list"
+    },
+    {
+      "id": "guarded-ownership-check",
+      "category": "IDOR/Tenant Isolation",
+      "file": "src/Deep.Api/Controllers/SecureController.cs",
+      "expectedGuard": "ownership check"
+    }
+  ],
+  "falsePositiveFiles": [
+    "src/Deep.Api/Controllers/SecureController.cs",
+    "src/Deep.Core/Services/SecureService.cs"
+  ],
+  "relationships": [
+    {
+      "from": "src/Deep.Api/Deep.Api.csproj",
+      "to": "src/Deep.Core/Deep.Core.csproj",
+      "type": "project-reference",
+      "crossProject": true
+    },
+    {
+      "from": "src/Deep.Api/Controllers/OrdersController.cs",
+      "to": "src/Deep.Api/Controllers/OrdersController.cs",
+      "type": "endpoint",
+      "crossProject": false
+    },
+    {
+      "from": "src/Deep.Api/Controllers/OrdersController.cs",
+      "to": "src/Deep.Core/Services/OrderService.cs",
+      "type": "endpoint-to-service",
+      "crossProject": true
+    },
+    {
+      "from": "src/Deep.Core/Services/OrderService.cs",
+      "to": "src/Deep.Core/Repositories/OrderRepository.cs",
+      "type": "service-to-repository",
+      "crossProject": false
+    },
+    {
+      "from": "src/Deep.Api/Controllers/IntegrationsController.cs",
+      "to": "src/Deep.Core/Services/IntegrationService.cs",
+      "type": "endpoint-to-service",
+      "crossProject": true
+    },
+    {
+      "from": "src/Deep.Api/Controllers/OrdersController.cs",
+      "to": "src/Deep.Core/Contracts/OrderDto.cs",
+      "type": "binds-dto",
+      "crossProject": true
+    },
+    {
+      "from": "src/Deep.Core/Services/OrderService.cs",
+      "to": "src/Deep.Core/Contracts/OrderDto.cs",
+      "type": "uses-type",
+      "crossProject": false
+    }
+  ],
+  "dependencies": [
+    {
+      "name": "Newtonsoft.Json",
+      "version": "12.0.3",
+      "versionSource": "central",
+      "relationship": "direct"
+    },
+    {
+      "name": "Serilog",
+      "version": "2.12.0",
+      "versionSource": "explicit",
+      "relationship": "direct"
+    },
+    {
+      "name": "Microsoft.Data.SqlClient",
+      "version": "5.1.0",
+      "versionSource": "explicit",
+      "relationship": "direct"
+    }
+  ]
+}

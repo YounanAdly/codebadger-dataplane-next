@@ -4,13 +4,12 @@
  * Local security scan orchestrator.
  *
  * One run = a batch plan executed with failure isolation:
- *   native:rules -> external:<tool>... -> correlation
+ *   native:rules (+ deterministic cross-file dataflow) -> external:<tool>... -> ai:review -> correlation
  *
  * Every completed batch is written to the durable local journal before the next
  * one starts. A failure in one engine never discards another engine's results,
  * and a scanner that could not run is reported as `unavailable` / `skipped`,
- * never as a clean scan. AI is not invoked here: this layer is local-only and
- * refuses to transmit source code.
+ * never as a clean scan.
  */
 
 import { createHash } from "node:crypto";
@@ -41,13 +40,16 @@ import { runCheckov } from "./adapters/checkov.ts";
 import { defaultKevCachePath, enrichFindingsWithKev, readKevCatalog } from "./kev-enrichment.ts";
 import { correlateFindings } from "./finding-correlator.ts";
 import { mapWithConcurrency, planConcurrency, snapshotResources } from "./resource-manager.ts";
-import { LocalJournal, readJournal, checkResumeCompatibility, type StageArchitecture } from "./local-journal.ts";
+import { LocalJournal, readJournal, checkResumeCompatibility, defaultJournalRoot, type StageArchitecture } from "./local-journal.ts";
 import { AI_PROMPT_VERSION, type AiTransport, type AiAnalysisResult } from "./ai-analysis.ts";
 import { runProcess } from "./process-runner.ts";
 import { buildFinding } from "./normalize.ts";
 import { computeWorkspaceSnapshot, databaseRevisionFingerprint } from "./scan-snapshot.ts";
 import { buildScanCoverageManifest, applyCoverageOutcome } from "./coverage.ts";
-import { buildRepositoryContextIndex } from "./ai-context.ts";
+import { buildRepositoryContextIndex, type RepositoryContextIndex } from "./ai-context.ts";
+import { buildSemanticProjectGraph, type SemanticGraph } from "./semantic-graph.ts";
+import { analyzeDotnetDataflow, dataflowFindingsToNormalized, type DataflowAssessment, type DataflowResult } from "./taint-analysis.ts";
+import { applyNuGetReachability, buildNuGetDependencyGraph, type NuGetDependencyGraph } from "./nuget.ts";
 import { atomicWriteJson } from "./sync-receipt.ts";
 
 const VERSION_PROBES: Record<ToolId, string[]> = TOOL_VERSION_PROBES;
@@ -106,8 +108,7 @@ function versionParts(version: string): [number, number, number] | null {
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
-/** True when the installed version is explicitly below the descriptor minimum. */
-function belowMinimumVersion(version: string | null, minVersion: string | null | undefined): boolean {
+function belowMinimumVersion(version: string | null, minVersion: string | null): boolean {
   if (!version || !minVersion) return false;
   const actual = versionParts(version);
   const minimum = versionParts(minVersion);
@@ -127,7 +128,7 @@ async function gitCommit(targetDir: string): Promise<string | null> {
 
 async function ruleCatalogFingerprint(): Promise<string> {
   const { SECURITY_RULES } = await import("../reviewer-core/security-rules.ts");
-  return sha256(SECURITY_RULES.map((rule: { id: string }) => rule.id).join(",")).slice(0, 32);
+  return sha256(SECURITY_RULES.map((rule) => rule.id).join(",")).slice(0, 32);
 }
 
 function emptyBatch(id: string, kind: BatchRecord["kind"], tool: ToolId | null): BatchRecord {
@@ -145,7 +146,6 @@ function emptyBatch(id: string, kind: BatchRecord["kind"], tool: ToolId | null):
   };
 }
 
-/** Convert native repository-assessment findings into the shared contract. */
 function nativeToNormalized(targetDir: string, nativeFindings: any[]): NormalizedFinding[] {
   const out: NormalizedFinding[] = [];
   for (const item of nativeFindings) {
@@ -174,13 +174,22 @@ function nativeToNormalized(targetDir: string, nativeFindings: any[]): Normalize
   return out;
 }
 
-async function runNativeBatch(targetDir: string, toolRoot: string): Promise<{ findings: NormalizedFinding[]; warnings: string[]; error: string | null; scannedFiles: number; nativeChecks: number; skippedFiles: Array<{ file: string; reason: string }> }> {
+async function runNativeBatch(targetDir: string, toolRoot: string): Promise<{
+  findings: NormalizedFinding[];
+  warnings: string[];
+  error: string | null;
+  scannedFiles: number;
+  nativeChecks: number;
+  skippedFiles: Array<{ file: string; reason: string }>;
+}> {
   const { assessRepository } = await import("../reviewer-core/repo-assessment.ts");
   const report = assessRepository({ targetDir, codreviaRoot: toolRoot, probeExternalScanners: false });
-  const findings = nativeToNormalized(targetDir, (report as any).findings ?? []);
+  const findings = nativeToNormalized(targetDir, report.findings ?? []);
   const warnings: string[] = [];
-  const skipped = (report as any)?.inventory?.skippedFiles;
-  if (Array.isArray(skipped) && skipped.length > 0) warnings.push(`${skipped.length} file(s) skipped by the native engine (generated/binary/oversized)`);
+  const skipped = report?.inventory?.skippedFiles;
+  if (Array.isArray(skipped) && skipped.length > 0) {
+    warnings.push(`${skipped.length} file(s) skipped by the native engine (generated/binary/oversized)`);
+  }
   const skippedFiles = Array.isArray(skipped)
     ? skipped
         .filter((entry: any) => entry && typeof entry.path === "string" && !entry.path.endsWith("/"))
@@ -190,10 +199,68 @@ async function runNativeBatch(targetDir: string, toolRoot: string): Promise<{ fi
     findings,
     warnings,
     error: null,
-    scannedFiles: Number((report as any)?.inventory?.scannedFiles ?? 0),
-    nativeChecks: Number((report as any)?.ruleBundle?.deterministicRulesActive ?? 0),
+    scannedFiles: Number(report?.inventory?.scannedFiles ?? 0),
+    nativeChecks: Number(report?.ruleBundle?.deterministicRulesActive ?? 0),
     skippedFiles,
   };
+}
+
+const DATAFLOW_CATEGORY_CWES: Record<string, string[]> = {
+  "sql-injection": ["CWE-89"],
+  ssrf: ["CWE-918"],
+  "path-traversal": ["CWE-22", "CWE-23"],
+  "file-upload-path": ["CWE-22", "CWE-434"],
+  "command-injection": ["CWE-78"],
+  "open-redirect": ["CWE-601"],
+  xss: ["CWE-79"],
+  "idor-tenant": ["CWE-290", "CWE-639", "CWE-863"],
+  "broken-function-auth": ["CWE-862", "CWE-306"],
+  deserialization: ["CWE-502"],
+};
+
+function actionLineRange(targetDir: string, file: string, methodName: string, methodLine: number): [number, number] | null {
+  try {
+    const lines = readFileSync(join(targetDir, file), "utf8").split(/\r?\n/);
+    const startIndex = Math.max(0, methodLine - 3);
+    let declarationIndex = -1;
+    for (let i = startIndex; i < Math.min(lines.length, methodLine + 4); i += 1) {
+      if (new RegExp(`\\b${methodName}\\s*\\(`).test(lines[i])) {
+        declarationIndex = i;
+        break;
+      }
+    }
+    if (declarationIndex < 0) return [methodLine, methodLine];
+    let depth = 0;
+    let opened = false;
+    for (let i = declarationIndex; i < lines.length; i += 1) {
+      for (const char of lines[i]) {
+        if (char === "{") {
+          depth += 1;
+          opened = true;
+        } else if (char === "}") depth -= 1;
+      }
+      if (opened && depth <= 0) return [declarationIndex + 1, i + 1];
+      if (!opened && /;\s*$/.test(lines[i])) return [declarationIndex + 1, i + 1];
+    }
+    return [declarationIndex + 1, lines.length];
+  } catch {
+    return null;
+  }
+}
+
+function findingGuardedByAssessment(finding: NormalizedFinding, assessment: DataflowAssessment, targetDir: string): boolean {
+  if (assessment.status !== "not-exploitable") return false;
+  const cwes = DATAFLOW_CATEGORY_CWES[assessment.category] ?? [];
+  if (!finding.cwe.some((cwe) => cwes.includes(cwe))) return false;
+  if (finding.file === assessment.file && Math.abs(finding.line - assessment.line) <= 2) return true;
+  if (typeof assessment.endpoint === "string") {
+    const match = assessment.endpoint.match(/^(.*):(\d+):([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (match && match[1] === finding.file) {
+      const range = actionLineRange(targetDir, match[1], match[3], Number(match[2]));
+      if (range && finding.line >= range[0] && finding.line <= range[1]) return true;
+    }
+  }
+  return false;
 }
 
 export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary> {
@@ -201,22 +268,47 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   if (!existsSync(targetDir) || !statSync(targetDir).isDirectory()) {
     throw new Error(`target directory does not exist: ${targetDir}`);
   }
-  const profile: ScanProfile = options.profile ?? "standard";
+  const profile = options.profile ?? "standard";
   const offline = options.offline ?? false;
   const aiRequested = options.ai ?? false;
   if (offline && aiRequested) {
     throw new Error("offline mode cannot send source code to an AI provider; drop --ai or drop --offline");
   }
-
   const toolRoot = resolve(options.toolRoot ?? process.cwd());
   const startedAt = new Date().toISOString();
   const limitations: string[] = [];
+
   const commitSha = await gitCommit(targetDir);
   if (!commitSha) limitations.push("no git commit detected; resume is limited to the rule/tool and snapshot fingerprint");
   const workspaceSnapshot = computeWorkspaceSnapshot(targetDir);
   if (workspaceSnapshot.truncated) limitations.push("workspace snapshot reached its file-safety cap; resume may not detect every change");
   if (!workspaceSnapshot.gitStatusIncluded) limitations.push("git status could not be read; snapshot covers filesystem files only");
   const databaseRevisions = databaseRevisionFingerprint(toolRoot);
+
+  let analysisIndex: RepositoryContextIndex | null = null;
+  let semanticGraph: SemanticGraph | null = null;
+  let dataflow: DataflowResult | null = null;
+  let dependencyGraph: NuGetDependencyGraph | null = null;
+  let dataflowFindings: NormalizedFinding[] = [];
+  try {
+    analysisIndex = buildRepositoryContextIndex(targetDir);
+    const graphFiles = analysisIndex.files.map((file) => ({ path: file.path, content: file.content }));
+    semanticGraph = buildSemanticProjectGraph(graphFiles);
+    dataflow = analyzeDotnetDataflow(graphFiles);
+    dependencyGraph = buildNuGetDependencyGraph(graphFiles);
+    dataflowFindings = dataflowFindingsToNormalized(targetDir, dataflow);
+    if (semanticGraph.stats.unresolvedRelationships > 0) {
+      limitations.push(`semantic project graph: ${semanticGraph.stats.relationships} relationship(s), ${semanticGraph.stats.resolvedRelationships} resolved, ${semanticGraph.stats.unresolvedRelationships} unresolved (kept explicit)`);
+    }
+    if (dataflow.findings.length > 0) {
+      limitations.push(`deterministic dataflow: ${dataflow.findings.length} evidence-backed finding(s), ${dataflow.assessments.filter((a) => a.status === "not-exploitable").length} guarded path assessment(s); no runtime proof`);
+    }
+    if (dependencyGraph.stats.unresolved > 0) {
+      limitations.push(`NuGet dependency graph: ${dependencyGraph.stats.unresolved} unresolved package/project reference(s); dependency presence does not prove exploitability`);
+    }
+  } catch (error) {
+    limitations.push(`semantic analysis stage failed: ${error instanceof Error ? error.message : String(error)}; source-text graph/dataflow results are unavailable for this run`);
+  }
 
   const selection = resolveEnginesForScan({ targetDir, profile, engines: options.engines ?? null });
   const toolIds = selection.engines;
@@ -227,6 +319,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   } else if (selection.selectionMode === "none") {
     limitations.push("engine selection: none → external scanners disabled for this run");
   }
+
   const discoveries = await Promise.all(
     TOOL_DESCRIPTORS.filter((descriptor) => toolIds.includes(descriptor.id)).map((descriptor) =>
       discoverTool(descriptor, VERSION_PROBES[descriptor.id], { rootDir: toolRoot }),
@@ -254,7 +347,10 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     snapshotId: workspaceSnapshot.snapshotId,
     databaseRevisions,
     aiPromptVersion: AI_PROMPT_VERSION,
+    semanticGraphFingerprint: semanticGraph?.fingerprint ?? null,
+    dependencyGraphFingerprint: dependencyGraph?.fingerprint ?? null,
   };
+
   const coverageManifest = buildScanCoverageManifest({
     targetDir,
     selectedEngines: toolIds,
@@ -264,7 +360,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   });
   coverageManifest.snapshotId = workspaceSnapshot.snapshotId;
 
-  // ── Resume ────────────────────────────────────────────────────────────────
   let resumedBatches = new Set<string>();
   let resumedBatchFindings: Record<string, NormalizedFinding[]> = {};
   let resumedStageIds = new Set<string>();
@@ -272,6 +367,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   let resumedArchitecture: StageArchitecture | null = null;
   let aiResult: AiAnalysisResult | null = null;
   let journal: LocalJournal;
+
   if (options.resume) {
     if (!options.runId) throw new Error("resume needs an explicit --run-id");
     const loaded = readJournal(options.runId, options.journalRoot);
@@ -282,10 +378,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
     resumedBatches = new Set(compatibility.completedBatchIds);
     resumedBatchFindings = loaded.findingsByBatch;
-    // AI is re-run at stage level on resume (completed stages are skipped internally).
     resumedBatches.delete("ai:review");
     resumedBatches.delete("correlation:dedupe");
-    // Stage-level resume (new architecture).
     const stages = loaded.stages ?? {};
     const completedStages = Object.values(stages).filter((stage) => stage.status === "completed");
     const currentIndex = buildRepositoryContextIndex(targetDir);
@@ -293,29 +387,27 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     const reusableStages = completedStages.filter((stage) => {
       if (!compatibility.snapshotChanged) return true;
       if (!stage.promptVersion || stage.promptVersion !== AI_PROMPT_VERSION) return false;
-      // Architecture depends on the repository map; changed files invalidate it.
       if (stage.id === "ai:architecture") return false;
-      // Reconciliation and investigation depend on cross-file findings/inputs.
       if (stage.type !== "module" && stage.type !== "investigation") return false;
       if (!stage.fileHashes || Object.keys(stage.fileHashes).length !== stage.files.length) return false;
       return stage.files.every((file) => currentHashes.has(file) && currentHashes.get(file) === stage.fileHashes?.[file]);
     });
     if (compatibility.snapshotChanged) {
-      // Whole-tree scanner batches cover all files and must rerun on content drift.
       resumedBatches = new Set([...resumedBatches].filter((id) => !/^(?:native|external|correlation):/.test(id)));
       limitations.push("workspace snapshot changed: completed whole-tree scanner batches will rerun; unchanged AI module stages are reused by file hash");
     }
+    if ((loaded.meta.fingerprint.semanticGraphFingerprint ?? null) !== (fingerprint.semanticGraphFingerprint ?? null)) {
+      limitations.push("semantic project graph changed: graph-dependent analysis and affected AI stages are recomputed; unchanged AI module stages are reused by file hash");
+    }
+    if ((loaded.meta.fingerprint.dependencyGraphFingerprint ?? null) !== (fingerprint.dependencyGraphFingerprint ?? null)) {
+      limitations.push("dependency graph changed: dependency reachability is recomputed; unrelated AI module stages are reused");
+    }
     resumedStageIds = new Set(reusableStages.map((stage) => stage.id));
     baselineAiFindings = reusableStages.flatMap((stage) => stage.findings ?? []);
-    // Architecture is a dependency of every module stage. Restore the saved
-    // structured context so resumed modules see the original view.
     const architectureStage = stages["ai:architecture"];
     if (resumedStageIds.has("ai:architecture") && architectureStage?.status === "completed") {
       resumedArchitecture = architectureStage.architecture ?? null;
     }
-    // Legacy recovery: merge completed stage ids from ai-transmission.json so
-    // that stages completed by an older run are never re-executed. Never reuse
-    // legacy stages without per-file hashes after a snapshot change.
     if (!compatibility.snapshotChanged) {
       try {
         const transmissionPath = join(loaded.path, "ai-transmission.json");
@@ -326,11 +418,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           for (const stage of legacyCompleted) {
             resumedStageIds.add(stage.id);
           }
-          // Preserve the original AI findings as an immutable baseline when no
-          // stage records exist yet, or when the legacy baseline is larger.
           const aiBatchFindings = loaded.findingsByBatch["ai:review"] ?? [];
           if (Object.keys(stages).length === 0 || baselineAiFindings.length < aiBatchFindings.length) {
-            // Merge baseline findings without duplicates.
             const merged: NormalizedFinding[] = [];
             const seen = new Set<string>();
             for (const finding of [...aiBatchFindings, ...baselineAiFindings]) {
@@ -345,19 +434,18 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           }
         }
       } catch {
-        // ignore unreadable transmission; fall through
+        // ignore unreadable transmission file
       }
     }
     if (Object.keys(stages).length > 0 && completedStages.length > 0) {
       const invalidated = completedStages.length - reusableStages.length;
       limitations.push(`resumed AI stages: ${reusableStages.length} reused${invalidated > 0 ? `, ${invalidated} invalidated by content hash` : ""}, ${Object.values(stages).filter((s) => s.status !== "completed").length} pending/failed`);
     }
-    // Never pretend the context is available when it was not recorded.
     if (resumedStageIds.has("ai:architecture") && !resumedArchitecture) {
       limitations.push("architecture context was not recorded by the earlier run; resumed AI stages continue without it");
     }
     journal = new LocalJournal(
-      resolve(options.journalRoot ?? (await import("./local-journal.ts")).defaultJournalRoot()),
+      resolve(options.journalRoot ?? defaultJournalRoot()),
       {
         ...loaded.meta,
         profile,
@@ -397,8 +485,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     const batch = emptyBatch(id, kind, tool);
     batches.push(batch);
     if (resumedBatches.has(id)) {
-      // Reused batches keep their findings: a resumed run must return the same
-      // result set as an uninterrupted run.
       const saved = resumedBatchFindings[id] ?? [];
       batch.status = "completed";
       batch.findings = saved.length;
@@ -441,7 +527,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
   };
 
-  // ── Native batch ──────────────────────────────────────────────────────────
   let filesScanned = 0;
   let nativeChecks = 0;
   let nativeSkippedFiles: Array<{ file: string; reason: string }> = [];
@@ -451,11 +536,14 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       filesScanned = native.scannedFiles;
       nativeChecks = native.nativeChecks;
       nativeSkippedFiles = native.skippedFiles;
-      return { findings: native.findings, warnings: native.warnings, error: native.error };
+      const combined = [...native.findings, ...dataflowFindings];
+      const warnings = [...native.warnings];
+      if (dataflowFindings.length > 0) warnings.push(`deterministic cross-file dataflow added ${dataflowFindings.length} evidence-backed finding(s)`);
+      if (dataflow && dataflow.findings.length > 0) warnings.push(`dataflow guard assessment: ${dataflow.assessments.length} guarded/not-exploitable path(s)`);
+      return { findings: combined, warnings, error: native.error };
     });
   }
 
-  // ── External batches ──────────────────────────────────────────────────────
   const resources = snapshotResources(targetDir);
   const plan = planConcurrency(resources, options.concurrency);
   limitations.push(`concurrency: ${plan.reason}`);
@@ -463,15 +551,14 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   const tempDir = mkdtempSync(join(tmpdir(), "codrevia-scan-"));
   const trivyCache = process.env.CODREVIA_TRIVY_CACHE ?? join(toolRoot, ".codrevia-tools", "cache", "trivy");
   mkdirSync(trivyCache, { recursive: true });
+
   const versionRejected = new Set<ToolId>();
   for (const discovered of discoveries) {
     if (discovered.path && belowMinimumVersion(discovered.version, discovered.descriptor.minVersion)) {
       versionRejected.add(discovered.descriptor.id);
     }
   }
-  const runnable = discoveries.filter(
-    (discovered) => discovered.path !== null && !versionRejected.has(discovered.descriptor.id),
-  );
+  const runnable = discoveries.filter((discovered) => discovered.path !== null && !versionRejected.has(discovered.descriptor.id));
 
   for (const discovered of discoveries) {
     if (!discovered.path) {
@@ -523,9 +610,10 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     const batchId = `external:${id}`;
     let scannerResult: ScannerResult;
     const execute = async (): Promise<ScannerResult> => {
+      const binary = discovered.path!;
       if (id === "semgrep") {
         return runSemgrep({
-          binary: discovered.path!,
+          binary,
           version: discovered.version,
           targetDir,
           offline,
@@ -536,7 +624,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       }
       if (id === "trivy") {
         return runTrivy({
-          binary: discovered.path!,
+          binary,
           version: discovered.version,
           targetDir,
           cacheDir: trivyCache,
@@ -547,7 +635,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       }
       if (id === "gitleaks") {
         return runGitleaks({
-          binary: discovered.path!,
+          binary,
           version: discovered.version,
           targetDir,
           reportPath: join(tempDir, `gitleaks-${Date.now()}.json`),
@@ -558,7 +646,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       }
       if (id === "osv-scanner") {
         return runOsvScanner({
-          binary: discovered.path!,
+          binary,
           version: discovered.version,
           targetDir,
           reportPath: join(tempDir, `osv-${Date.now()}.json`),
@@ -568,17 +656,16 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         });
       }
       if (id === "bandit") {
-        return runBandit({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+        return runBandit({ binary, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
       }
       if (id === "gosec") {
-        return runGosec({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+        return runGosec({ binary, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
       }
       if (id === "eslint-plugin-security") {
-        return runEslintPluginSecurity({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+        return runEslintPluginSecurity({ binary, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
       }
-      return runCheckov({ binary: discovered.path!, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
+      return runCheckov({ binary, version: discovered.version, targetDir, timeoutMs: options.timeoutMs, signal: options.signal });
     };
-
     try {
       scannerResult = await execute();
     } catch (error) {
@@ -597,7 +684,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     return { batchId, scannerResult };
   });
 
-  // Reused external scanners on resume (no re-execution).
   if (resumedBatches.size > 0) {
     for (const discovered of runnable) {
       const id = `external:${discovered.descriptor.id}`;
@@ -615,14 +701,18 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           findings: saved,
           error: null,
           warnings: ["reused from the local journal"],
-        } as any,
+        },
       });
     }
   }
 
   for (const { batchId, scannerResult } of externalResults) {
     const batch = emptyBatch(batchId, "external", scannerResult.tool);
-    batch.status = scannerResult.status === "ok" || scannerResult.status === "no-findings" ? "completed" : scannerResult.status === "skipped" ? "skipped" : "failed";
+    batch.status = scannerResult.status === "ok" || scannerResult.status === "no-findings"
+      ? "completed"
+      : scannerResult.status === "skipped"
+        ? "skipped"
+        : "failed";
     batch.startedAt = null;
     batch.completedAt = new Date().toISOString();
     batch.durationMs = scannerResult.durationMs;
@@ -642,7 +732,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     report(batch, batch.status);
   }
 
-  // Offline database status is reported, never assumed.
   let offlineDatabaseIncomplete = false;
   for (const descriptor of TOOL_DESCRIPTORS) {
     if (!toolIds.includes(descriptor.id) || !descriptor.requiresDatabase) continue;
@@ -653,14 +742,11 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   }
   if (offline && toolIds.length === 0) limitations.push("no external engines selected; native checks only");
 
-  // ── Hybrid AI stage (explicit consent required) ───────────────────────────
   let aiStagesIncomplete = false;
   if (aiRequested) {
     if (!options.aiConsent) {
       limitations.push("AI analysis requested without --ai-consent; no source code was transmitted");
     } else if (!options.aiTransport && !process.env.GEMINI_API_KEY) {
-      // Preserve the legacy diagnostic used by existing privacy tests while
-      // still refusing to call any provider or silently report success.
       limitations.push("AI analysis was authorized but GEMINI_API_KEY is not set and no server AI transport is available; no AI call was made");
     } else {
       await runBatch("ai:review", "ai", null, async () => {
@@ -679,6 +765,9 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           maxDurationMs: options.aiMaxDurationMs,
           maxTokens: options.aiMaxTokens,
           explicitDeferRemaining: options.aiDeferRemaining,
+          semanticGraph,
+          dataflow,
+          dependencyGraph,
           commitSha,
           profile,
           configHash: fingerprint.configHash,
@@ -705,7 +794,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         if (ai.droppedFindings.length > 0) {
           limitations.push(`${ai.droppedFindings.length} AI finding(s) dropped: the cited file/line is not in this commit`);
         }
-        // Merge newly generated findings with the preserved baseline (no double count by fingerprint).
         const merged: NormalizedFinding[] = [];
         const seen = new Set<string>();
         for (const finding of [...baselineAiFindings, ...ai.findings]) {
@@ -725,7 +813,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
   }
 
-  // ── Correlation ───────────────────────────────────────────────────────────
   const kevPath = options.kevCatalogPath ?? defaultKevCachePath(toolRoot);
   let kevCatalog = null;
   if (existsSync(kevPath)) {
@@ -738,23 +825,61 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     const result = enrichFindingsWithKev(findings, kevCatalog);
     return result.findings;
   };
+
   await runBatch(
     "correlation:dedupe",
     "correlation",
     null,
     async () => {
       const correlated = correlateFindings(allFindings);
-      return { findings: enrichLocally(correlated.findings), warnings: correlated.duplicateCount > 0 ? [`${correlated.duplicateCount} duplicate finding(s) merged`] : [] };
+      return {
+        findings: enrichLocally(correlated.findings),
+        warnings: correlated.duplicateCount > 0 ? [`${correlated.duplicateCount} duplicate finding(s) merged`] : [],
+      };
     },
     // Derived from the other batches: never persisted, so readJournal cannot double count.
     false,
   );
 
-  const correlated = enrichLocally(correlateFindings(allFindings).findings);
+  let correlated = enrichLocally(correlateFindings(allFindings).findings);
+  if (dependencyGraph) correlated = applyNuGetReachability(correlated, dependencyGraph);
+  if (dataflow && dataflow.assessments.length > 0) {
+    const beforeGuard = correlated.length;
+    correlated = correlated.filter((finding) => !dataflow!.assessments.some((assessment) => findingGuardedByAssessment(finding, assessment, targetDir)));
+    const suppressed = beforeGuard - correlated.length;
+    if (suppressed > 0) {
+      limitations.push(`deterministic guard reconciliation suppressed ${suppressed} raw scanner finding(s) on guarded paths (retained as not-exploitable dataflow assessments)`);
+    }
+  }
+  const finalAiResult = aiResult as AiAnalysisResult | null;
+  if (finalAiResult) {
+    for (const finding of correlated) {
+      const assessment = finalAiResult.assessments.find((item) =>
+        (item.fingerprint && item.fingerprint === finding.fingerprint) || (item.file === finding.file && item.line === finding.line),
+      );
+      if (!assessment) continue;
+      finding.aiAssessment = {
+        status: assessment.status ?? "needs-manual-verification",
+        reason: assessment.reason ?? assessment.assessment,
+        supportingEvidence: assessment.supportingEvidence ?? [],
+        contradictingEvidence: assessment.contradictingEvidence ?? [],
+      };
+      if (finding.aiAssessment.status === "not-exploitable") finding.validation = "potential";
+    }
+  }
+
+  try {
+    if (semanticGraph) atomicWriteJson(join(journal.dir, "semantic-graph.json"), semanticGraph);
+    if (dataflow) atomicWriteJson(join(journal.dir, "dataflow.json"), dataflow);
+    if (dependencyGraph) atomicWriteJson(join(journal.dir, "dependencies.json"), dependencyGraph);
+  } catch {
+    // Non-fatal: artifact export failed but run summary still carries them.
+  }
+
   const kevMatched = correlated.filter((finding) => finding.kev?.listed === true).length;
   const intelligence = {
     kev: {
-      status: (kevCatalog ? "loaded" : "not-loaded") as "loaded" | "not-loaded",
+      status: kevCatalog ? ("loaded" as const) : ("not-loaded" as const),
       source: "CISA KEV",
       catalogVersion: kevCatalog?.catalogVersion ?? null,
       releasedAt: kevCatalog?.dateReleased ?? null,
@@ -764,9 +889,8 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     },
   };
 
-  // ── Unified coverage accounting ───────────────────────────────────────────
   const nativeBatch = batches.find((batch) => batch.id === "native:rules");
-  const aiCoverage = (aiResult as AiAnalysisResult | null)?.coverage;
+  const aiCoverage = finalAiResult?.coverage;
   const coverage = applyCoverageOutcome(coverageManifest, toolIds, {
     native: options.skipNative
       ? { status: "skipped" }
@@ -777,14 +901,12 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         },
     engines: Object.fromEntries(toolIds.map((id) => {
       const scanner = scanners.find((entry) => entry.tool === id);
-      return [id, scanner
-        ? { status: scanner.status, reason: scanner.error ?? scanner.warnings[0] ?? null }
-        : { status: "unavailable", reason: "no scanner result was produced" }];
+      return [id, scanner ? { status: scanner.status, reason: scanner.error ?? scanner.warnings[0] ?? null } : { status: "unavailable", reason: "no scanner result was produced" }];
     })),
     ai: {
       requested: aiRequested,
       consent: !!options.aiConsent,
-      enabled: aiResult !== null,
+      enabled: finalAiResult !== null,
       analyzedFiles: aiCoverage?.analyzedFiles ?? [],
       failedFiles: aiCoverage?.failedFiles ?? [],
       deferredFiles: aiCoverage?.deferredFiles ?? [],
@@ -804,9 +926,6 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   }
   atomicWriteJson(join(journal.dir, "coverage.json"), coverage);
 
-  // ── Status ────────────────────────────────────────────────────────────────
-  // The derived correlation batch alone never makes a run with no completed
-  // engine look successful.
   const substantive = batches.filter((batch) => batch.id !== "correlation:dedupe");
   const failed = substantive.filter((batch) => batch.status === "failed");
   const skipped = substantive.filter((batch) => batch.status === "skipped");
@@ -816,27 +935,25 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   else if (failed.length > 0) status = "partially_completed";
   else if (skipped.length > 0) status = "completed_with_warnings";
   else status = "completed";
-
   if (aiRequested) {
     const aiBatch = batches.find((batch) => batch.id === "ai:review");
     if (!aiBatch || aiBatch.status !== "completed" || aiStagesIncomplete) {
       if (status === "completed") status = "completed_with_warnings";
     }
   }
-  // An offline scan missing its local vulnerability database ran, but its
-  // dependency coverage is incomplete; never present it as a clean completed run.
   if (status === "completed" && offlineDatabaseIncomplete) status = "completed_with_warnings";
-  const hasIncompleteCoverage = (!options.skipNative && (coverage.layers.native.deferred > 0 || coverage.layers.native.failed > 0))
-    || (aiRequested && coverage.layers.ai.deferred > 0) || coverage.layers.ai.failed > 0
+  const hasIncompleteCoverage =
+    (!options.skipNative && (coverage.layers.native.deferred > 0 || coverage.layers.native.failed > 0))
+    || (aiRequested && coverage.layers.ai.deferred > 0)
+    || coverage.layers.ai.failed > 0
     || Object.values(coverage.layers.engines).some((layer) => layer.deferred > 0 || layer.failed > 0);
   if (status === "completed" && hasIncompleteCoverage) status = "completed_with_warnings";
 
   try {
     rmSync(tempDir, { recursive: true, force: true });
   } catch {
-    // temp cleanup is best effort
+    // ignore cleanup errors
   }
-
   journal.finish(status);
 
   return {
@@ -858,5 +975,17 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     journalPath: journal.dir,
     coverage,
     intelligence,
+    ...(semanticGraph ? { semanticGraph } : {}),
+    ...(dataflow ? { dataflow } : {}),
+    ...(dependencyGraph ? { dependencyGraph } : {}),
+    ...(finalAiResult
+      ? {
+          investigator: {
+            hypotheses: finalAiResult.hypotheses as unknown as Array<Record<string, unknown>>,
+            contextRetrievals: finalAiResult.contextRetrievals as unknown as Array<Record<string, unknown>>,
+            investigations: finalAiResult.investigations as unknown as Array<Record<string, unknown>>,
+          },
+        }
+      : {}),
   };
 }

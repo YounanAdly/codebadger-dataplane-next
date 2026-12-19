@@ -1,17 +1,18 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- scanner/AI JSON is untrusted and validated at runtime */
 // src/lib/security-tools/ai-analysis.ts
 /**
- * Hybrid AI security analysis (Gemini) on top of the local scanner layer.
+ * Hybrid AI security investigator (Gemini) on top of the local scanner layer.
  *
  * Stages:
- *   A/B  architecture + security map        (repository map only, no raw code)
- *   C/F  module batches                     (redacted code, gap discovery)
- *   D/E  scanner-finding investigation      (local findings + related code)
+ *   A/B  architecture + security map        (repository map + graph metadata, no raw code)
+ *   C/F  module batches                     (redacted code, cross-file gap discovery)
+ *   R    reconciliation                     (cross-module relationships, guards, hypotheses)
+ *   D/E  scanner-finding investigation      (local findings + dataflow paths + related code)
  *
  * Hard rules enforced here:
  * - explicit authorization is required before any source text is sent;
  * - every transmitted file passes the context index exclusions + redaction;
- * - one transport call per stage, no retry, no provider fallback;
+ * - one transport call per stage (plus at most one bounded context retrieval follow-up);
  * - every AI finding must point at a real file and line, or it is dropped;
  * - a failed stage never removes locally produced scanner findings.
  */
@@ -33,6 +34,9 @@ import {
   type RepositoryContextIndex,
 } from "./ai-context.ts";
 import { buildDotnetSecurityContext, relatedContextSnippets, type DotnetSecurityContext } from "./dotnet-context.ts";
+import type { SemanticGraph } from "./semantic-graph.ts";
+import type { DataflowResult } from "./taint-analysis.ts";
+import type { NuGetDependencyGraph } from "./nuget.ts";
 
 export type AiStage = "architecture" | "module" | "investigation" | "reconciliation";
 
@@ -68,7 +72,7 @@ export type AiTransportResult = string | {
 export type AiTransport = (request: AiTransportRequest) => Promise<AiTransportResult>;
 
 /** Version of the stage instructions; recorded so a resume can be audited. */
-export const AI_PROMPT_VERSION = "codrevia-ai-stage-v2";
+export const AI_PROMPT_VERSION = "codrevia-ai-stage-v3";
 
 export interface AiStageResult {
   id: string;
@@ -83,6 +87,50 @@ export interface AiArchitecture {
   summary: string;
   trustBoundaries: string[];
   sensitiveOperations: string[];
+}
+
+export interface AiHypothesis {
+  id: string;
+  category: string;
+  endpoint: string | null;
+  source: string | null;
+  sink: string | null;
+  files: string[];
+  requiredContext: string[];
+  supportingEvidence: string[];
+  missingEvidence: string[];
+  status: string;
+  stageId: string;
+}
+
+export interface AiInvestigation {
+  target: string;
+  file: string | null;
+  line: number | null;
+  status: string;
+  supportingEvidence: string[];
+  contradictingEvidence: string[];
+  explanation: string;
+  stageId: string;
+}
+
+export interface AiContextRetrieval {
+  stageId: string;
+  file: string;
+  line: number;
+  reason: string;
+  lines: string[];
+}
+
+export interface AiAssessment {
+  fingerprint: string;
+  file: string;
+  line: number;
+  assessment: string;
+  status?: string;
+  reason?: string;
+  supportingEvidence?: string[];
+  contradictingEvidence?: string[];
 }
 
 export interface AiAnalysisOptions {
@@ -123,6 +171,10 @@ export interface AiAnalysisOptions {
   commitSha?: string | null;
   profile?: string | null;
   configHash?: string | null;
+  /** Optional source-derived deep analysis artifacts provided to the investigator. */
+  semanticGraph?: SemanticGraph | null;
+  dataflow?: DataflowResult | null;
+  dependencyGraph?: NuGetDependencyGraph | null;
 }
 
 export interface AiCoverage {
@@ -145,10 +197,13 @@ export interface AiAnalysisResult {
   model: string;
   architecture: AiArchitecture | null;
   findings: NormalizedFinding[];
-  assessments: Array<{ fingerprint: string; file: string; line: number; assessment: string }>;
+  assessments: AiAssessment[];
   stages: AiStageResult[];
   transmitted: Array<{ file: string; bytes: number }>;
   droppedFindings: Array<{ file: string; line: number; reason: string }>;
+  hypotheses: AiHypothesis[];
+  contextRetrievals: AiContextRetrieval[];
+  investigations: AiInvestigation[];
   error: string | null;
   coverage: AiCoverage;
   budget: {
@@ -167,13 +222,22 @@ export interface AiAnalysisResult {
   dotnetContext: DotnetSecurityContext | null;
 }
 
-const SYSTEM_PROMPT = `You are Codrevia's application security reviewer.
-You receive source code that the operator explicitly authorized for analysis.
-Report only vulnerabilities you can prove from the shown code.
+const SYSTEM_PROMPT = `You are Codrevia's application security investigator.
+You receive source code that the operator explicitly authorized for analysis, plus optional source-derived relationship/guard metadata.
+Report only vulnerabilities supported by the shown evidence. Never invent files, line numbers, source code or guards.
 Every finding MUST cite a file path exactly as given and a line that exists.
-Never invent files, line numbers or code. Never output secrets you see.
+A method or attribute name alone is not proof of authorization or sanitization; require concrete evidence on the execution path.
+Never output secrets you see.
+Use honest verification statuses: confirmed, strong-evidence, potential, needs-manual-verification, not-exploitable, unresolved.
 Return ONE JSON object and nothing else, with this shape:
-{"findings":[{"file":"path/as/given","line":123,"title":"short title","description":"why it is exploitable, with the data flow","severity":"critical|high|medium|low","confidence":"high|medium|low","cwe":["CWE-89"],"remediation":"concrete fix","evidence":"the exact source line"}],"summary":"two sentences","notes":["optional"]}`;
+{"findings":[{"file":"path/as/given","line":123,"title":"short title","description":"why it is exploitable, with the source-to-sink path","severity":"critical|high|medium|low","confidence":"high|medium|low","cwe":["CWE-89"],"remediation":"concrete fix","evidence":"the exact source line","status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","sourceToSink":["endpoint -> controller -> service -> sink"],"guards":["guard with file/line evidence or none"],"supportingEvidence":["..."],"contradictingEvidence":["..."],"exploitabilityConditions":["..."]}],
+"hypotheses":[{"category":"SQL Injection","endpoint":"...","source":"...","sink":"...","files":["src/..."],"requiredContext":["..."],"supportingEvidence":["..."],"missingEvidence":["..."]}],
+"assessments":[{"file":"...","line":1,"status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","reason":"...","supportingEvidence":["..."],"contradictingEvidence":["..."]}],
+"investigations":[{"target":"...","file":"...","line":1,"status":"...","supportingEvidence":["..."],"contradictingEvidence":["..."],"explanation":"..."}],
+"contextRequests":[{"file":"path/to/source.cs","line":10,"reason":"need the authorization guard implementation"}],
+"summary":"two sentences","notes":["optional"]}`;
+
+const ALLOWED_AI_STATUS = ["confirmed", "strong-evidence", "potential", "needs-manual-verification", "not-exploitable", "unresolved"];
 
 function fenceStripped(text: string): string {
   const trimmed = text.trim();
@@ -206,6 +270,19 @@ function lineAt(targetDir: string, relPath: string, line: number): string | null
   } catch {
     return null;
   }
+}
+
+function normalizeAiStatus(raw: unknown): string {
+  const value = String(raw ?? "").trim().toLowerCase().replace(/[_ ]+/g, "-");
+  if (ALLOWED_AI_STATUS.includes(value)) return value;
+  if (value === "uncertain") return "needs-manual-verification";
+  if (value === "false-positive") return "not-exploitable";
+  if (value === "high-confidence") return "strong-evidence";
+  return "needs-manual-verification";
+}
+
+function toStringList(value: unknown, limit = 8): string[] {
+  return Array.isArray(value) ? value.map((item) => String(item).slice(0, 400)).filter(Boolean).slice(0, limit) : [];
 }
 
 /**
@@ -256,6 +333,27 @@ export function validateAiFinding(
   });
   if (!finding) return { finding: null, reason: "normalization failed" };
   if (!evidenceMatches) finding.validation = "potential";
+  const status = normalizeAiStatus(raw?.status ?? (evidenceMatches ? "strong-evidence" : "needs-manual-verification"));
+  const steps = toStringList(raw?.sourceToSink, 8);
+  const path = steps.map((step, index) => ({
+    kind: index === 0 ? "source" : index === steps.length - 1 ? "sink" : "propagation",
+    file: relPath,
+    line,
+    method: String(raw?.title ?? "ai"),
+    evidence: step,
+  }));
+  finding.analysis = {
+    engine: `ai:${model}`,
+    status,
+    endpoint: typeof raw?.endpoint === "string" ? raw.endpoint.slice(0, 200) : null,
+    path,
+    guards: toStringList(raw?.guards, 8).map((guard) => ({ kind: "guard", file: relPath, line, method: String(raw?.title ?? "ai"), evidence: guard })),
+    sanitizers: [],
+    limitations: [
+      "AI-proposed analysis; source line existence is validated, but runtime exploitability is not proven.",
+      ...toStringList(raw?.exploitabilityConditions, 4).map((item) => `Exploitability condition: ${item}`),
+    ],
+  };
   return { finding, reason: null };
 }
 
@@ -279,7 +377,35 @@ export function createGeminiTransport(): AiTransport {
   };
 }
 
-function architecturePrompt(index: RepositoryContextIndex): string {
+function architecturePrompt(
+  index: RepositoryContextIndex,
+  semanticGraph?: SemanticGraph | null,
+  dataflow?: DataflowResult | null,
+  dependencyGraph?: NuGetDependencyGraph | null,
+): string {
+  const graphLines = semanticGraph
+    ? [
+        "Source-derived project graph summary (metadata only, not runtime proof):",
+        `projects: ${semanticGraph.projects.map((p) => `${p.path}${p.targetFrameworks.length ? ` [${p.targetFrameworks.join(",")}]` : ""}`).join(", ") || "none"}`,
+        `types: ${semanticGraph.stats.types}, methods: ${semanticGraph.stats.methods}, endpoints: ${semanticGraph.stats.endpoints}, relationships: ${semanticGraph.stats.relationships} (resolved ${semanticGraph.stats.resolvedRelationships}, unresolved ${semanticGraph.stats.unresolvedRelationships})`,
+        `endpoints: ${semanticGraph.endpoints.slice(0, 40).map((e) => `${e.httpMethod ?? ""} ${e.route ?? e.method} (${e.file}:${e.line}, auth=${e.effectiveAuthorization})`).join("; ") || "none"}`,
+        `middleware: ${semanticGraph.middleware.slice(0, 20).map((m) => `${m.file}:${m.line} ${m.kind}`).join("; ") || "none"}`,
+        `auth configuration: ${semanticGraph.authConfiguration.slice(0, 20).map((a) => `${a.file}:${a.line} [${a.kind}]`).join("; ") || "none"}`,
+        `unresolved relationships: ${semanticGraph.unresolved.slice(0, 20).map((u) => `${u.relation}:${u.target} (${u.reason})`).join("; ") || "none"}`,
+      ]
+    : [];
+  const dataflowLines = dataflow
+    ? [
+        `deterministic dataflow: ${dataflow.stats.pathsConfirmed} trace(s), ${dataflow.stats.guardsRecorded} guard(s), ${dataflow.stats.unresolvedCalls} unresolved call(s)`,
+        ...dataflow.findings.slice(0, 20).map((f) => `- ${f.ruleId} ${f.file}:${f.line} status=${f.status}`),
+        ...dataflow.assessments.slice(0, 10).map((a) => `- guard ${a.category} ${a.file}:${a.line} status=${a.status}`),
+      ]
+    : [];
+  const dependencyLines = dependencyGraph
+    ? [
+        `dependencies: ${dependencyGraph.stats.distinctPackages} package(s), ${dependencyGraph.stats.transitivePackages} transitive, ${dependencyGraph.stats.packagesWithSourceReference} with source reference, ${dependencyGraph.stats.unresolved} unresolved`,
+      ]
+    : [];
   return [
     "Repository map (no source code yet):",
     `languages: ${index.languages.join(", ") || "unknown"}`,
@@ -287,14 +413,36 @@ function architecturePrompt(index: RepositoryContextIndex): string {
     `files indexed: ${index.totals.scanned}`,
     `entry points: ${index.entryPoints.slice(0, 60).join(", ") || "none detected"}`,
     `config files: ${index.configFiles.slice(0, 40).join(", ") || "none"}`,
+    ...graphLines,
+    ...dataflowLines,
+    ...dependencyLines,
     "",
     "Describe the architecture and the security boundaries. Reply as JSON:",
-    '{"summary":"...","trustBoundaries":["..."],"sensitiveOperations":["..."]}',
+    '{"summary":"...","trustBoundaries":["..."],"sensitiveOperations":["..."],"hypotheses":[]}',
   ].join("\n");
 }
 
-function modulePrompt(batch: ContextBatch, architecture: AiArchitecture | null, context: DotnetSecurityContext | null): string {
+function modulePrompt(
+  batch: ContextBatch,
+  architecture: AiArchitecture | null,
+  context: DotnetSecurityContext | null,
+  semanticGraph?: SemanticGraph | null,
+  dataflow?: DataflowResult | null,
+): string {
   const related = context ? relatedContextSnippets(context, batch.files) : [];
+  const fileSet = new Set(batch.files);
+  const graphRelations = (semanticGraph?.relationships ?? [])
+    .filter((rel) => fileSet.has(rel.from) || (rel.to !== null && fileSet.has(rel.to)))
+    .slice(0, 40)
+    .map((rel) => `- ${rel.from} --${rel.type}--> ${rel.target}${rel.to ? ` (${rel.to})` : " (unresolved)"} [${rel.provenance.file}:${rel.provenance.line}] ${rel.provenance.evidence.slice(0, 160)}`);
+  const endpointLines = (semanticGraph?.endpoints ?? [])
+    .filter((endpoint) => fileSet.has(endpoint.file))
+    .slice(0, 20)
+    .map((endpoint) => `- ${endpoint.httpMethod ?? ""} ${endpoint.route ?? endpoint.method} ${endpoint.file}:${endpoint.line} auth=${endpoint.effectiveAuthorization}${endpoint.authEvidence.length ? ` (${endpoint.authEvidence.map((e) => e.evidence).join("; ").slice(0, 220)})` : ""}`);
+  const dataflowLines = (dataflow?.findings ?? [])
+    .filter((finding) => fileSet.has(finding.file))
+    .slice(0, 20)
+    .map((finding) => `- ${finding.ruleId} ${finding.file}:${finding.line} status=${finding.status}; path=${finding.path.map((step) => `${step.file}:${step.line}:${step.method}`).join(" -> ")}; guards=${finding.guards.map((g) => g.evidence).join("; ") || "none"}`);
   const relatedBlock = related.length > 0
     ? [
         "Related source-derived symbol signatures/contracts (not full source; use only as context):",
@@ -307,7 +455,12 @@ function modulePrompt(batch: ContextBatch, architecture: AiArchitecture | null, 
     "Review this module for exploitable vulnerabilities, including cross-file risks you can infer from these files.",
     "Also report security gaps that deterministic rules usually miss: authorization checks, tenant isolation, business logic, and state changes without guard.",
     "A helper or attribute name does not prove authorization; require evidence of the check, user/resource identity, and ownership/tenant predicate.",
+    "For each serious issue, state the source-to-sink path, guards checked, supporting and contradicting evidence, and an honest verification status.",
+    "If you need another file or line to verify a hypothesis, add bounded contextRequests (max 4) to your JSON response; do not request whole files.",
     `Files: ${batch.files.join(", ")}`,
+    endpointLines.length > 0 ? `Endpoints in this batch:\n${endpointLines.join("\n")}` : "",
+    graphRelations.length > 0 ? `Source-derived relationships touching this batch:\n${graphRelations.join("\n")}` : "",
+    dataflowLines.length > 0 ? `Deterministic dataflow evidence touching this batch (verify, do not trust blindly):\n${dataflowLines.join("\n")}` : "",
     ...relatedBlock,
     "",
     batch.content,
@@ -318,18 +471,29 @@ function investigationPrompt(
   localFindings: NormalizedFinding[],
   batch: ContextBatch,
   architecture: AiArchitecture | null,
+  dataflow?: DataflowResult | null,
+  hypotheses: AiHypothesis[] = [],
 ): string {
-  const list = localFindings.slice(0, 25).map((finding) =>
-    `- ${finding.provenance[0]?.tool ?? "scanner"} ${finding.file}:${finding.line} ${finding.title}`,
-  );
+  const list = localFindings.slice(0, 25).map((finding) => {
+    const analysis = finding.analysis
+      ? ` dataflowStatus=${finding.analysis.status} guards=${finding.analysis.guards.map((g) => g.evidence).join("; ") || "none"}`
+      : "";
+    return `- ${finding.provenance[0]?.tool ?? "scanner"} ${finding.file}:${finding.line} ${finding.title}${analysis}`;
+  });
+  const dfLines = (dataflow?.findings ?? [])
+    .slice(0, 20)
+    .map((finding) => `- ${finding.ruleId} ${finding.file}:${finding.line} status=${finding.status} guards=${finding.guards.map((g) => g.evidence).join("; ") || "none"}`);
   return [
     architecture ? `Architecture summary: ${architecture.summary}` : "",
-    "Local scanners reported these findings:",
+    "Local scanners and deterministic dataflow reported these findings:",
     list.join("\n") || "- none",
+    ...(dfLines.length ? ["Deterministic dataflow paths (verify against source, search for bypasses):", ...dfLines] : []),
+    ...(hypotheses.length ? [`Open hypotheses: ${hypotheses.slice(0, 10).map((h) => `${h.category} (${h.endpoint ?? "unknown"})`).join("; ")}`] : []),
     "",
-    "For each finding decide: confirmed (real exploit path shown below), uncertain, or false_positive, with a short reason.",
-    "Also report any additional vulnerability in the same code path.",
-    'Reply as JSON: {"assessments":[{"file":"...","line":1,"assessment":"confirmed|uncertain|false_positive","reason":"..."}],"findings":[...]}',
+    "For each finding decide: confirmed, strong-evidence, potential, needs-manual-verification, not-exploitable, or unresolved, with concrete reason and supporting/contradicting evidence.",
+    "Reject a scanner finding only when the shown full execution path proves an effective guard. A helper or attribute name alone is not proof.",
+    "Also report any additional vulnerability in the same code path, with source-to-sink evidence.",
+    'Reply as JSON: {"assessments":[{"file":"...","line":1,"status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","reason":"...","supportingEvidence":["..."],"contradictingEvidence":["..."]}],"findings":[...],"hypotheses":[...],"contextRequests":[]}',
     "",
     `Files: ${batch.files.join(", ")}`,
     batch.content,
@@ -351,25 +515,42 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     stages: [],
     transmitted: [],
     droppedFindings: [],
+    hypotheses: [],
+    contextRetrievals: [],
+    investigations: [],
     error: null,
     coverage: {
-      eligibleFiles: 0, excludedFiles: 0, plannedBatches: 0, selectedFiles: 0, analyzedFiles: [], failedFiles: [], pendingFiles: [],
-      deferredFiles: [], coveragePercent: 0,
+      eligibleFiles: 0,
+      excludedFiles: 0,
+      plannedBatches: 0,
+      selectedFiles: 0,
+      analyzedFiles: [],
+      failedFiles: [],
+      pendingFiles: [],
+      deferredFiles: [],
+      coveragePercent: 0,
       limits: { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 64, maxTotalFiles: 10_000 },
       indexTruncated: false,
     },
     budget: {
-      maxBatchesPerCycle: 64, maxCycles: 16, cyclesRun: 0, maxRequests: 1024, requestsUsed: 0,
-      maxDurationMs: 30 * 60 * 1000, elapsedMs: 0, maxTokens: 2_000_000, tokensUsed: 0, tokensReported: false, exhaustedBy: null,
+      maxBatchesPerCycle: 64,
+      maxCycles: 16,
+      cyclesRun: 0,
+      maxRequests: 1024,
+      requestsUsed: 0,
+      maxDurationMs: 30 * 60 * 1000,
+      elapsedMs: 0,
+      maxTokens: 2_000_000,
+      tokensUsed: 0,
+      tokensReported: false,
+      exhaustedBy: null,
     },
     dotnetContext: null,
   };
-
   if (!options.consent) {
     result.error = "AI analysis requires explicit authorization for source-code transmission";
     return result;
   }
-
   const transport = options.transport ?? createGeminiTransport();
   const maxBatchesPerCycle = Math.max(1, Math.floor(options.maxBatches ?? 64));
   const maxCycles = Math.max(1, Math.floor(options.maxCycles ?? 16));
@@ -389,8 +570,12 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     else if (tokensReported && tokensUsed >= maxTokens) budgetStopReason = "token-budget";
     return budgetStopReason;
   };
-  // Metadata of the most recent transport call, copied into the stage record.
-  let lastExecution: { provider: string | null; model: string | null; usage: AiStageUsage | null; requestId: string | null } | null = null;
+  let lastExecution: {
+    provider: string | null;
+    model: string | null;
+    usage: AiStageUsage | null;
+    requestId: string | null;
+  } | null = null;
   const runTransport = async (request: AiTransportRequest): Promise<string> => {
     requestCount += 1;
     const answer = await transport(request);
@@ -411,9 +596,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
     return answer.text;
   };
+
   const index = buildRepositoryContextIndex(options.targetDir);
-  // Plan ALL eligible batches so batch ids stay stable across continuation
-  // cycles and resumes. maxBatches is the per-cycle execution budget.
   const plan = planContextCoverage(index, {
     maxBatches: Math.max(1, index.files.length),
     maxFilesPerBatch: options.maxFilesPerBatch,
@@ -440,25 +624,23 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     },
     indexTruncated: index.truncated,
   };
-  // Identifies the exact analysed content set (including file bytes), so changed
-  // source cannot reuse stale AI results when Git HEAD is unchanged.
-  const contextFingerprint = createHash("sha256")
-    .update(JSON.stringify({
-      commitSha: options.commitSha ?? null,
-      configHash: options.configHash ?? null,
-      promptVersion: AI_PROMPT_VERSION,
-      files: index.files.map((file) => `${file.path}:${file.sha256}`).sort(),
-    }))
-    .digest("hex")
-    .slice(0, 32);
+  const contextFingerprint = createHash("sha256").update(JSON.stringify({
+    commitSha: options.commitSha ?? null,
+    configHash: options.configHash ?? null,
+    promptVersion: AI_PROMPT_VERSION,
+    files: index.files.map((file) => `${file.path}:${file.sha256}`).sort(),
+  })).digest("hex").slice(0, 32);
+
   const progress = options.onProgress ?? (() => {});
   const resumed = new Set(options.resumeStageIds ?? []);
   let stopAll = false;
   let currentCycle: number | null = null;
+  const retrievedContextKeys = new Set<string>();
   const persistStage = options.persistStage ?? options.onStagePersist ?? options.stageRecorder;
+
   const makeStageRecord = (input: {
     id: string;
-    type: string;
+    type: AiStage;
     status: StageRecord["status"];
     files: string[];
     findings: NormalizedFinding[];
@@ -466,7 +648,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     completedAt: string | null;
     error: string | null;
     errorClass: string | null;
-    architecture?: StageRecord["architecture"];
+    architecture?: AiArchitecture | null;
     cycle?: number | null;
   }): StageRecord => ({
     id: input.id,
@@ -495,9 +677,10 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     cycle: input.cycle ?? currentCycle ?? null,
     promptVersion: AI_PROMPT_VERSION,
   });
+
   const classifyError = (error: unknown): { status: "failed" | "unknown"; errorClass: string | null; message: string; stop: boolean } => {
     const message = error instanceof Error ? error.message : String(error);
-    const info = (error as { info?: { errorClass?: string; httpStatus?: number } })?.info;
+    const info = (error as any)?.info;
     const errorClass = info?.errorClass ?? null;
     if (errorClass === "quota_daily_exhausted" || errorClass === "quota_unallocated" || errorClass === "quota_exhausted") {
       return { status: "failed", errorClass, message, stop: true };
@@ -521,13 +704,64 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
   };
 
-  // ── Stage A/B: architecture ───────────────────────────────────────────────
+  const captureStructured = (parsed: any, stageId: string, files: string[], localFindings: NormalizedFinding[]) => {
+    const rawHypotheses = Array.isArray(parsed?.hypotheses) ? parsed.hypotheses : [];
+    for (const raw of rawHypotheses) {
+      result.hypotheses.push({
+        id: `hyp-${result.hypotheses.length + 1}`,
+        category: String(raw?.category ?? "unknown").slice(0, 120),
+        endpoint: typeof raw?.endpoint === "string" ? raw.endpoint.slice(0, 200) : null,
+        source: typeof raw?.source === "string" ? raw.source.slice(0, 200) : null,
+        sink: typeof raw?.sink === "string" ? raw.sink.slice(0, 200) : null,
+        files: Array.isArray(raw?.files) ? raw.files.map(String).slice(0, 20) : files.slice(0, 20),
+        requiredContext: toStringList(raw?.requiredContext),
+        supportingEvidence: toStringList(raw?.supportingEvidence),
+        missingEvidence: toStringList(raw?.missingEvidence),
+        status: normalizeAiStatus(raw?.status ?? "needs-manual-verification"),
+        stageId,
+      });
+    }
+    const rawInvestigations = Array.isArray(parsed?.investigations) ? parsed.investigations : [];
+    for (const raw of rawInvestigations) {
+      const file = typeof raw?.file === "string" ? toRelativePath(options.targetDir, raw.file) : null;
+      result.investigations.push({
+        target: String(raw?.target ?? raw?.title ?? "unknown").slice(0, 200),
+        file,
+        line: Number.isFinite(Number(raw?.line)) ? Number(raw.line) : null,
+        status: normalizeAiStatus(raw?.status),
+        supportingEvidence: toStringList(raw?.supportingEvidence),
+        contradictingEvidence: toStringList(raw?.contradictingEvidence),
+        explanation: String(raw?.explanation ?? raw?.reason ?? "").slice(0, 1000),
+        stageId,
+      });
+    }
+    const rawAssessments = Array.isArray(parsed?.assessments) ? parsed.assessments : [];
+    for (const item of rawAssessments) {
+      const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
+      if (!file) continue;
+      const line = Number(item?.line ?? 0);
+      const status = normalizeAiStatus(item?.status ?? item?.assessment);
+      const reason = String(item?.reason ?? "").slice(0, 400);
+      const matched = localFindings.find((finding) => finding.file === file && finding.line === line)
+        ?? localFindings.find((finding) => finding.file === file);
+      const rawLabel = item?.status ?? item?.assessment ?? "unknown";
+      result.assessments.push({
+        fingerprint: matched?.fingerprint ?? "",
+        file,
+        line,
+        assessment: `${String(rawLabel).slice(0, 40)}: ${reason.slice(0, 300)}`,
+        status,
+        reason,
+        supportingEvidence: toStringList(item?.supportingEvidence),
+        contradictingEvidence: toStringList(item?.contradictingEvidence),
+      });
+    }
+  };
+
   progress(`architecture analysis over ${index.totals.scanned} indexed file(s)`);
   const architectureFiles: string[] = [];
   const archStartedAt = new Date().toISOString();
   if (resumed.has("ai:architecture")) {
-    // Reuse the saved context: no new request, and later stages still get the
-    // architecture view the original run produced.
     result.architecture = options.resumedArchitecture ?? null;
     result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
   } else if (checkBudget()) {
@@ -537,9 +771,15 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   } else {
     persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "running", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: null, error: null, errorClass: null }));
     try {
-      const text = await runTransport({ system: SYSTEM_PROMPT, user: architecturePrompt(index), stage: "architecture", stageId: "ai:architecture" });
+      const text = await runTransport({
+        system: SYSTEM_PROMPT,
+        user: architecturePrompt(index, options.semanticGraph, options.dataflow, options.dependencyGraph),
+        stage: "architecture",
+        stageId: "ai:architecture",
+      });
       const parsed = parseJsonObject(text);
       if (parsed) {
+        captureStructured(parsed, "ai:architecture", [], options.localFindings ?? []);
         result.architecture = {
           summary: String(parsed.summary ?? "").slice(0, 2000),
           trustBoundaries: Array.isArray(parsed.trustBoundaries) ? parsed.trustBoundaries.map(String).slice(0, 20) : [],
@@ -569,8 +809,6 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       result.stages.push({ id: "ai:architecture", stage: "architecture", status: classified.status, findings: 0, error: message, files: architectureFiles });
       result.error = message;
       persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: classified.status, files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: new Date().toISOString(), error: message, errorClass: classified.errorClass }));
-      // A failed architecture stage does not stop module review, but it does
-      // mean the whole analysis cannot be reported as clean.
       if (classified.stop) {
         stopAll = true;
         result.status = "failed";
@@ -581,12 +819,24 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
   }
 
+  const localFindingsForCapture = () => options.localFindings ?? [];
   const collect = (parsed: any, stageId: string, stage: AiStage, files: string[]) => {
+    captureStructured(parsed, stageId, files, localFindingsForCapture());
     const rawFindings = Array.isArray(parsed?.findings) ? parsed.findings : [];
     let accepted = 0;
     for (const raw of rawFindings) {
       const { finding, reason } = validateAiFinding(raw, options.targetDir, model);
       if (finding) {
+        const supporting = toStringList(raw?.supportingEvidence);
+        const contradicting = toStringList(raw?.contradictingEvidence);
+        if (supporting.length || contradicting.length) {
+          finding.aiAssessment = {
+            status: finding.analysis?.status ?? "needs-manual-verification",
+            reason: `AI investigation: ${String(raw?.description ?? "").slice(0, 240)}`,
+            supportingEvidence: supporting,
+            contradictingEvidence: contradicting,
+          };
+        }
         result.findings.push(finding);
         accepted += 1;
       } else {
@@ -609,21 +859,62 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
     persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
     try {
-      const text = await runTransport({ system: SYSTEM_PROMPT, user, stage, stageId });
+      let text = await runTransport({ system: SYSTEM_PROMPT, user, stage, stageId });
       recordTransmission(batch.files);
-      const parsed = parseJsonObject(text);
+      let parsed = parseJsonObject(text);
+      const firstParsed = parsed;
+      if (parsed) {
+        const requested = Array.isArray(parsed.contextRequests) ? parsed.contextRequests : [];
+        const allowed = requested.filter((item: any) => typeof item?.file === "string").slice(0, 4);
+        if (allowed.length > 0 && result.contextRetrievals.length < 32 && !stopAll && !checkBudget()) {
+          const blocks: string[] = [];
+          for (const request of allowed) {
+            const target = indexByPath.get(String(request.file));
+            if (!target) continue;
+            const center = Math.max(1, Number(request.line) || 1);
+            const retrievalKey = `${target.path}:${Math.max(1, center - 8)}:24`;
+            if (retrievedContextKeys.has(retrievalKey)) continue;
+            retrievedContextKeys.add(retrievalKey);
+            const lines = target.content.split(/\r?\n/);
+            const start = Math.max(0, center - 8);
+            const window = lines.slice(start, start + 24);
+            result.contextRetrievals.push({
+              stageId,
+              file: target.path,
+              line: center,
+              reason: String(request.reason ?? "requested by investigator").slice(0, 200),
+              lines: window.map((line, i) => `L${start + i + 1}: ${line.slice(0, 240)}`),
+            });
+            blocks.push(`// requested context: ${target.path} (around line ${center})\n${window.map((line, i) => `L${start + i + 1}: ${line.slice(0, 240)}`).join("\n")}`);
+          }
+          if (blocks.length > 0 && !stopAll && !checkBudget()) {
+            const followUser = `${user}\n\nRequested repository context (bounded, redacted, read-only):\n${blocks.join("\n\n")}\n\nNow return the final JSON result for this stage.`;
+            text = await runTransport({ system: SYSTEM_PROMPT, user: followUser, stage, stageId: `${stageId}:context` });
+            const followParsed = parseJsonObject(text);
+            if (followParsed && firstParsed) {
+              parsed = {
+                ...firstParsed,
+                ...followParsed,
+                hypotheses: [...(Array.isArray(firstParsed.hypotheses) ? firstParsed.hypotheses : []), ...(Array.isArray(followParsed.hypotheses) ? followParsed.hypotheses : [])],
+                investigations: [...(Array.isArray(firstParsed.investigations) ? firstParsed.investigations : []), ...(Array.isArray(followParsed.investigations) ? followParsed.investigations : [])],
+                assessments: [...(Array.isArray(firstParsed.assessments) ? firstParsed.assessments : []), ...(Array.isArray(followParsed.assessments) ? followParsed.assessments : [])],
+              };
+            } else {
+              parsed = followParsed;
+            }
+          }
+        }
+      }
       if (!parsed) {
         result.stages.push({ id: stageId, stage, status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
         persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
         return;
       }
-      // collect but track accepted count and findings for this stage
       const before = result.findings.length;
       collect(parsed, stageId, stage, batch.files);
       const accepted = result.findings.length - before;
       const stageFindings = result.findings.slice(before);
       persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "completed", files: batch.files, findings: stageFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
-      // fix findings count on the pushed stage (collect pushed with accepted)
       const last = result.stages[result.stages.length - 1];
       if (last && last.id === stageId) last.findings = accepted;
     } catch (error) {
@@ -641,13 +932,11 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
   };
 
-  // ── Stage C/F: bounded continuation cycles of module review ───────────────
   let cyclesRun = 0;
   for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
     const batch = batches[batchIndex];
     const stageId = `ai:${batch.id}`;
     const cycle = Math.floor(batchIndex / maxBatchesPerCycle) + 1;
-    // Reuse a completed unchanged stage without a request, even after a budget stop.
     if (resumed.has(stageId)) {
       result.stages.push({ id: stageId, stage: "module", status: "completed", findings: 0, error: null, files: batch.files });
       continue;
@@ -667,14 +956,13 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         continue;
       }
       cyclesRun = Math.max(cyclesRun, cycle);
-      await reviewBatch(batch, "module", modulePrompt(batch, result.architecture, dotnetContext), stageId);
+      await reviewBatch(batch, "module", modulePrompt(batch, result.architecture, dotnetContext, options.semanticGraph, options.dataflow), stageId);
     } finally {
       currentCycle = null;
     }
   }
   result.budget.cyclesRun = cyclesRun;
 
-  // ── Cross-batch reconciliation (evidence-backed integration) ─────────────
   if (!stopAll && batches.length > 1) {
     const stageId = "ai:reconciliation";
     if (resumed.has(stageId)) {
@@ -699,21 +987,30 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         controlLines.join("\n") || "- none found",
         "Findings so far:",
         findingLines.join("\n") || "- none",
-        'Reply as JSON: {"findings":[...],"assessments":[{"file":"...","line":1,"assessment":"confirmed|uncertain|false_positive","reason":"..."}]}',
+        ...((options.dataflow?.findings ?? []).length
+          ? [
+              "Deterministic dataflow paths (verify, seek bypasses and contradicting guard evidence):",
+              ...(options.dataflow?.findings ?? []).slice(0, 40).map((finding) => `- ${finding.ruleId} ${finding.file}:${finding.line} status=${finding.status}; path=${finding.path.map((step) => `${step.file}:${step.line}:${step.method}`).join(" -> ")}; guards=${finding.guards.map((guard) => guard.evidence).join("; ") || "none"}`),
+            ]
+          : []),
+        ...(result.hypotheses.length
+          ? [
+              "Open hypotheses:",
+              ...result.hypotheses.slice(0, 20).map((hypothesis) => `- ${hypothesis.id} ${hypothesis.category} endpoint=${hypothesis.endpoint ?? "unknown"} files=${hypothesis.files.join(",")} missing=${hypothesis.missingEvidence.join("; ") || "none"}`),
+            ]
+          : []),
+        ...((options.semanticGraph?.unresolved ?? []).length
+          ? [
+              "Unresolved source relationships (do not claim these as proven):",
+              ...(options.semanticGraph?.unresolved ?? []).slice(0, 20).map((item) => `- ${item.file} ${item.relation} ${item.target}: ${item.reason}`),
+            ]
+          : []),
+        'Reply as JSON: {"findings":[...],"hypotheses":[...],"assessments":[{"file":"...","line":1,"status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","reason":"...","supportingEvidence":["..."],"contradictingEvidence":["..."]}],"investigations":[...],"contextRequests":[...]}',
       ].filter(Boolean).join("\n");
       try {
         const text = await runTransport({ system: SYSTEM_PROMPT, user, stage: "reconciliation", stageId });
         const parsed = parseJsonObject(text);
         if (parsed) {
-          const assessments = Array.isArray(parsed.assessments) ? parsed.assessments : [];
-          for (const item of assessments) {
-            const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
-            if (!file) continue;
-            result.assessments.push({
-              fingerprint: "", file, line: Number(item?.line ?? 0),
-              assessment: `${String(item?.assessment ?? "unknown")}: ${String(item?.reason ?? "").slice(0, 300)}`,
-            });
-          }
           const before = result.findings.length;
           collect(parsed, stageId, "reconciliation", []);
           const stageFindings = result.findings.slice(before);
@@ -731,7 +1028,6 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
   }
 
-  // ── Stage D/E: investigate local scanner findings ─────────────────────────
   const localFindings = (options.localFindings ?? []).filter((finding) => finding.source !== "ai");
   if (!stopAll && localFindings.length > 0) {
     const related = new Set(localFindings.map((finding) => finding.file));
@@ -755,24 +1051,13 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
           try {
             const text = await runTransport({
               system: SYSTEM_PROMPT,
-              user: investigationPrompt(localFindings, batch, result.architecture),
+              user: investigationPrompt(localFindings, batch, result.architecture, options.dataflow, result.hypotheses),
               stage: "investigation",
               stageId: "ai:investigation",
             });
             recordTransmission(batch.files);
             const parsed = parseJsonObject(text);
             if (parsed) {
-              const assessments = Array.isArray(parsed.assessments) ? parsed.assessments : [];
-              for (const item of assessments) {
-                const file = toRelativePath(options.targetDir, String(item?.file ?? ""));
-                if (!file) continue;
-                result.assessments.push({
-                  fingerprint: "",
-                  file,
-                  line: Number(item?.line ?? 0),
-                  assessment: `${String(item?.assessment ?? "unknown")}: ${String(item?.reason ?? "").slice(0, 300)}`,
-                });
-              }
               const beforeInv = result.findings.length;
               collect(parsed, stageId, "investigation", batch.files);
               const invFindings = result.findings.slice(beforeInv);
@@ -804,7 +1089,9 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const failedFiles = new Set<string>();
   const pending = new Map<string, string>();
   const deferred = new Map<string, string>();
-  const pendingReason = explicitDeferRemainingLabel(options) ? "user-deferred" : (budgetStopReason ?? (cycleLimitReached ? "cycle-budget" : "cycle-budget"));
+  const pendingReason = explicitDeferRemainingLabel(options)
+    ? "user-deferred"
+    : budgetStopReason ?? (cycleLimitReached ? "cycle-budget" : "cycle-budget");
   for (const stage of result.stages) {
     if (!["module", "investigation", "reconciliation"].includes(stage.stage)) continue;
     for (const file of stage.files) {
@@ -814,8 +1101,14 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       else pending.set(file, stage.status === "pending" ? pendingReason : "stage-incomplete");
     }
   }
-  for (const file of analyzed) { pending.delete(file); deferred.delete(file); }
-  for (const file of failedFiles) { pending.delete(file); deferred.delete(file); }
+  for (const file of analyzed) {
+    pending.delete(file);
+    deferred.delete(file);
+  }
+  for (const file of failedFiles) {
+    pending.delete(file);
+    deferred.delete(file);
+  }
   for (const entry of plan.deferredFiles) {
     if (analyzed.has(entry.file) || failedFiles.has(entry.file) || pending.has(entry.file)) continue;
     deferred.set(entry.file, options.explicitDeferRemaining ? "user-deferred" : entry.reason);
@@ -826,16 +1119,13 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     if (options.explicitDeferRemaining) deferred.set(file, "user-deferred");
     else pendingEntries.push({ file, reason });
   }
-  // Pending entries stay visible as deferred in coverage accounting (with a
-  // distinct budget reason) AND as pendingFiles, so completion is never claimed.
   for (const entry of pendingEntries) deferred.set(entry.file, entry.reason);
+
   result.coverage.analyzedFiles = [...analyzed].sort();
   result.coverage.failedFiles = [...failedFiles].sort();
   result.coverage.pendingFiles = pendingEntries.sort((a, b) => a.file.localeCompare(b.file));
   result.coverage.deferredFiles = [...deferred.entries()].map(([file, reason]) => ({ file, reason })).sort((a, b) => a.file.localeCompare(b.file));
-  result.coverage.coveragePercent = result.coverage.eligibleFiles > 0
-    ? Math.round((analyzed.size / result.coverage.eligibleFiles) * 100)
-    : 100;
+  result.coverage.coveragePercent = result.coverage.eligibleFiles > 0 ? Math.round((analyzed.size / result.coverage.eligibleFiles) * 100) : 100;
   result.budget = {
     maxBatchesPerCycle,
     maxCycles,
