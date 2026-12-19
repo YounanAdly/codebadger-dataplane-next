@@ -583,6 +583,457 @@ test("correlation preserves both Semgrep rule identities and raw provenance when
   assert.equal(new Set(merged.provenance.map((entry) => entry.toolRuleId)).size, 2);
 });
 
+test("adversarial 1: adjacent SQLi findings with different sources/sinks stay separate", () => {
+  const first = sampleFinding({
+    id: "sqli-1",
+    fingerprint: "fp-sqli-1",
+    file: "src/Orders.cs",
+    line: 10,
+    cwe: ["CWE-89"],
+    cve: [],
+    originalRuleId: "sec-dataflow-dotnet-sql-injection",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-sql-injection" }],
+    evidence: "ExecuteSqlRaw(customerQuery)",
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: "src/Orders.cs:8:FindCustomer",
+      path: [
+        { kind: "source", file: "src/Orders.cs", line: 8, method: "FindCustomer", evidence: "customerQuery" },
+        { kind: "sink", file: "src/Orders.cs", line: 10, method: "FindCustomer", evidence: "ExecuteSqlRaw(customerQuery)" },
+      ],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const second = sampleFinding({
+    id: "sqli-2",
+    fingerprint: "fp-sqli-2",
+    file: "src/Orders.cs",
+    line: 12,
+    cwe: ["CWE-89"],
+    cve: [],
+    originalRuleId: "sec-dataflow-dotnet-sql-injection",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-sql-injection" }],
+    evidence: "ExecuteSqlRaw(invoiceFilter)",
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: "src/Orders.cs:11:FindInvoice",
+      path: [
+        { kind: "source", file: "src/Orders.cs", line: 11, method: "FindInvoice", evidence: "invoiceFilter" },
+        { kind: "sink", file: "src/Orders.cs", line: 12, method: "FindInvoice", evidence: "ExecuteSqlRaw(invoiceFilter)" },
+      ],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const correlated = correlateFindings([first, second]);
+  assert.equal(correlated.findings.length, 2);
+  assert.equal(correlated.duplicateCount, 0);
+});
+
+test("adversarial 2: same-CWE vulnerabilities in different methods stay separate", () => {
+  const first = sampleFinding({
+    id: "cwe-m1",
+    fingerprint: "fp-cwe-m1",
+    file: "src/Repo.cs",
+    line: 15,
+    cwe: ["CWE-89"],
+    cve: [],
+    originalRuleId: "sec-dataflow-dotnet-sql-injection",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-sql-injection" }],
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: null,
+      path: [{ kind: "sink", file: "src/Repo.cs", line: 15, method: "DeleteById", evidence: "ExecuteSqlRaw(idSql)" }],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const second = sampleFinding({
+    id: "cwe-m2",
+    fingerprint: "fp-cwe-m2",
+    file: "src/Repo.cs",
+    line: 45,
+    cwe: ["CWE-89"],
+    cve: [],
+    originalRuleId: "sec-dataflow-dotnet-sql-injection",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-sql-injection" }],
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: null,
+      path: [{ kind: "sink", file: "src/Repo.cs", line: 45, method: "SearchByName", evidence: "ExecuteSqlRaw(nameSql)" }],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const correlated = correlateFindings([first, second]);
+  assert.equal(correlated.findings.length, 2);
+  assert.equal(correlated.duplicateCount, 0);
+});
+
+test("adversarial 3: duplicate scanner evidence for the same operation merges", () => {
+  const first = sampleFinding({
+    id: "dup-op-1",
+    fingerprint: "fp-dup-op-1",
+    file: "src/Cmd.cs",
+    line: 22,
+    cwe: ["CWE-78"],
+    cve: [],
+    originalRuleId: "sec-injection-dotnet-process-shell",
+    provenance: [{ tool: "codrevia-native", toolVersion: null, toolRuleId: "sec-injection-dotnet-process-shell" }],
+    evidence: "Process.Start(userArgs)",
+    severity: "medium",
+  });
+  const second = sampleFinding({
+    id: "dup-op-2",
+    fingerprint: "fp-dup-op-2",
+    file: "src/Cmd.cs",
+    line: 22,
+    cwe: ["CWE-78"],
+    cve: [],
+    originalRuleId: "sec-injection-dotnet-process-shell",
+    provenance: [{ tool: "semgrep", toolVersion: "1.189.0", toolRuleId: "sec-injection-dotnet-process-shell" }],
+    evidence: "Process.Start(userArgs)",
+    severity: "high",
+  });
+  const correlated = correlateFindings([first, second]);
+  assert.equal(correlated.findings.length, 1);
+  assert.equal(correlated.duplicateCount, 1);
+  assert.equal(correlated.findings[0].severity, "high");
+  assert.equal(correlated.findings[0].provenance.length, 2);
+});
+
+test("adversarial 4: native and Semgrep findings on the same operation preserve both rule IDs and provenance", () => {
+  const native = sampleFinding({
+    id: "nat-1",
+    fingerprint: "fp-nat-1",
+    source: "native",
+    nativeRuleId: "sec-injection-dotnet-process-shell",
+    originalRuleId: "sec-injection-dotnet-process-shell",
+    provenance: [{ tool: "codrevia-native", toolVersion: null, toolRuleId: "sec-injection-dotnet-process-shell" }],
+    file: "src/Exec.cs",
+    line: 30,
+    cwe: ["CWE-78"],
+    cve: [],
+    evidence: "Process.Start(cmdInput)",
+  });
+  const semgrep = sampleFinding({
+    id: "sem-1",
+    fingerprint: "fp-sem-1",
+    source: "external-scanner",
+    originalRuleId: "codrevia-command-injection-request-input",
+    provenance: [{ tool: "semgrep", toolVersion: "1.189.0", toolRuleId: "codrevia-command-injection-request-input" }],
+    file: "src/Exec.cs",
+    line: 30,
+    cwe: ["CWE-78"],
+    cve: [],
+    evidence: "Process.Start(cmdInput)",
+  });
+  const correlated = correlateFindings([native, semgrep]);
+  assert.equal(correlated.findings.length, 1);
+  assert.equal(correlated.duplicateCount, 1);
+  const merged = correlated.findings[0];
+  assert.deepEqual(
+    merged.provenance.map((entry) => entry.toolRuleId).sort(),
+    ["codrevia-command-injection-request-input", "sec-injection-dotnet-process-shell"],
+  );
+  assert.deepEqual(
+    merged.provenance.map((entry) => entry.tool).sort(),
+    ["codrevia-native", "semgrep"],
+  );
+});
+
+test("adversarial 5: one vulnerability reached via multiple paths merges and retains all paths", () => {
+  const pathA = sampleFinding({
+    id: "mp-1",
+    fingerprint: "fp-mp-1",
+    file: "src/OrderRepo.cs",
+    line: 13,
+    cwe: ["CWE-89"],
+    cve: [],
+    originalRuleId: "sec-dataflow-dotnet-sql-injection",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-sql-injection" }],
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "potential",
+      endpoint: "src/OrdersController.cs:10:Create",
+      path: [
+        { kind: "source", file: "src/OrdersController.cs", line: 10, method: "Create", evidence: "dto.Notes" },
+        { kind: "sink", file: "src/OrderRepo.cs", line: 13, method: "SaveRawAsync", evidence: "ExecuteSqlRawAsync(sql)" },
+      ],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const pathB = sampleFinding({
+    id: "mp-2",
+    fingerprint: "fp-mp-2",
+    file: "src/OrderRepo.cs",
+    line: 13,
+    cwe: ["CWE-89"],
+    cve: [],
+    originalRuleId: "sec-dataflow-dotnet-sql-injection",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-sql-injection" }],
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: "src/AdminOrdersController.cs:14:Import",
+      path: [
+        { kind: "source", file: "src/AdminOrdersController.cs", line: 14, method: "Import", evidence: "batchDto.Notes" },
+        { kind: "propagation", file: "src/OrderService.cs", line: 18, method: "ImportAsync", evidence: "SaveRawAsync(batchDto)" },
+        { kind: "sink", file: "src/OrderRepo.cs", line: 13, method: "SaveRawAsync", evidence: "ExecuteSqlRawAsync(sql)" },
+      ],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const correlated = correlateFindings([pathA, pathB]);
+  assert.equal(correlated.findings.length, 1);
+  assert.equal(correlated.duplicateCount, 1);
+  const merged = correlated.findings[0];
+  assert.equal(merged.analysis?.status, "strong-evidence");
+  assert.equal(merged.analysis?.paths?.length, 2);
+  assert.equal(merged.analysis?.endpoints?.length, 2);
+});
+
+test("adversarial 6: separate endpoints sharing a CWE stay separate", () => {
+  const first = sampleFinding({
+    id: "ep-1",
+    fingerprint: "fp-ep-1",
+    file: "src/AdminController.cs",
+    line: 12,
+    cwe: ["CWE-862"],
+    cve: [],
+    originalRuleId: "sec-authz-permit-all-sensitive",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-authz-permit-all-sensitive" }],
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: "src/AdminController.cs:12:DeleteUser",
+      path: [{ kind: "source", file: "src/AdminController.cs", line: 12, method: "DeleteUser", evidence: "[AllowAnonymous]" }],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const second = sampleFinding({
+    id: "ep-2",
+    fingerprint: "fp-ep-2",
+    file: "src/AdminController.cs",
+    line: 24,
+    cwe: ["CWE-862"],
+    cve: [],
+    originalRuleId: "sec-authz-permit-all-sensitive",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-authz-permit-all-sensitive" }],
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: "src/AdminController.cs:24:ExportAudit",
+      path: [{ kind: "source", file: "src/AdminController.cs", line: 24, method: "ExportAudit", evidence: "[AllowAnonymous]" }],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const correlated = correlateFindings([first, second]);
+  assert.equal(correlated.findings.length, 2);
+  assert.equal(correlated.duplicateCount, 0);
+});
+
+test("adversarial 7: same file and adjacent lines without root-cause evidence stay separate", () => {
+  const first = sampleFinding({
+    id: "adj-1",
+    fingerprint: "fp-adj-1",
+    file: "src/Mixed.cs",
+    line: 10,
+    cwe: ["CWE-79"],
+    cve: [],
+    originalRuleId: "rule-alpha",
+    provenance: [{ tool: "semgrep", toolVersion: "1.189.0", toolRuleId: "rule-alpha" }],
+    evidence: "WriteAlpha(firstValue)",
+  });
+  const second = sampleFinding({
+    id: "adj-2",
+    fingerprint: "fp-adj-2",
+    file: "src/Mixed.cs",
+    line: 12,
+    cwe: ["CWE-79"],
+    cve: [],
+    originalRuleId: "rule-beta",
+    provenance: [{ tool: "semgrep", toolVersion: "1.189.0", toolRuleId: "rule-beta" }],
+    evidence: "WriteBeta(secondValue)",
+  });
+  const correlated = correlateFindings([first, second]);
+  assert.equal(correlated.findings.length, 2);
+  assert.equal(correlated.duplicateCount, 0);
+});
+
+test("adversarial 8: correlated multi-scanner findings preserve all origin locations", () => {
+  const dataflow = sampleFinding({
+    id: "loc-df",
+    fingerprint: "fp-loc-df",
+    source: "native",
+    nativeRuleId: "sec-dataflow-dotnet-deserialization",
+    originalRuleId: "sec-dataflow-dotnet-deserialization",
+    provenance: [{ tool: "codrevia-dataflow", toolVersion: null, toolRuleId: "sec-dataflow-dotnet-deserialization" }],
+    file: "src/IntegrationService.cs",
+    line: 18,
+    cwe: ["CWE-502"],
+    cve: [],
+    evidence: "JsonConvert.DeserializeObject<object>(payload, settings)",
+    analysis: {
+      engine: "codrevia-dataflow",
+      status: "strong-evidence",
+      endpoint: null,
+      path: [
+        { kind: "propagation", file: "src/IntegrationService.cs", line: 17, method: "ParsePayload", evidence: "TypeNameHandling = TypeNameHandling.All" },
+        { kind: "sink", file: "src/IntegrationService.cs", line: 18, method: "ParsePayload", evidence: "JsonConvert.DeserializeObject<object>(payload, settings)" },
+      ],
+      guards: [],
+      sanitizers: [],
+      limitations: [],
+    },
+  });
+  const native = sampleFinding({
+    id: "loc-nat",
+    fingerprint: "fp-loc-nat",
+    source: "native",
+    nativeRuleId: "sec-deser-php-java-dotnet-ruby",
+    originalRuleId: "sec-deser-php-java-dotnet-ruby",
+    provenance: [{ tool: "codrevia-native", toolVersion: null, toolRuleId: "sec-deser-php-java-dotnet-ruby" }],
+    file: "src/IntegrationService.cs",
+    line: 17,
+    cwe: ["CWE-502"],
+    cve: [],
+    evidence: "new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All }",
+  });
+  const correlated = correlateFindings([native, dataflow]);
+  assert.equal(correlated.findings.length, 1);
+  assert.equal(correlated.duplicateCount, 1);
+  const merged = correlated.findings[0];
+  const lines = (merged.relatedLocations ?? []).map((entry) => `${entry.file}:${entry.line}`).sort();
+  assert.deepEqual(lines, ["src/IntegrationService.cs:17", "src/IntegrationService.cs:18"]);
+  assert.equal(correlated.groups.length, 1);
+  assert.equal(correlated.groups[0].locations.length, 2);
+});
+
+test("correlation never merges unrelated non-dependency findings that only share a CVE", () => {
+  const first = sampleFinding({
+    id: "no-pkg-1",
+    fingerprint: "fp-no-pkg-1",
+    file: "src/ServiceA.cs",
+    line: 12,
+    cwe: ["CWE-89"],
+    cve: ["CVE-2099-0001"],
+    ghsa: ["GHSA-2099-0001-aaaa"],
+    package: null,
+    packageIdentity: null,
+    provenance: [{ tool: "scanner-a", toolVersion: "1.0.0", toolRuleId: "CVE-2099-0001" }],
+  });
+  const second = sampleFinding({
+    id: "no-pkg-2",
+    fingerprint: "fp-no-pkg-2",
+    file: "src/ServiceB.cs",
+    line: 44,
+    cwe: ["CWE-89"],
+    cve: ["CVE-2099-0001"],
+    ghsa: ["GHSA-2099-0001-aaaa"],
+    package: null,
+    packageIdentity: null,
+    provenance: [{ tool: "scanner-b", toolVersion: "2.0.0", toolRuleId: "CVE-2099-0001" }],
+  });
+  const correlated = correlateFindings([first, second]);
+  assert.equal(correlated.findings.length, 2);
+  assert.equal(correlated.duplicateCount, 0);
+});
+
+test("dependency correlation merges genuine duplicates across scanners and separates different versions/ecosystems", () => {
+  const trivy = sampleFinding({
+    id: "dep-trivy",
+    fingerprint: "fp-dep-trivy",
+    file: "src/App/App.csproj",
+    line: 1,
+    severity: "high",
+    confidence: "medium",
+    cvss: 8.1,
+    cve: ["CVE-2099-1234"],
+    ghsa: [],
+    cwe: [],
+    originalRuleId: "CVE-2099-1234",
+    provenance: [{ tool: "trivy", toolVersion: "0.77.0", toolRuleId: "CVE-2099-1234" }],
+    package: { name: "Newtonsoft.Json", version: "12.0.3", fixedVersion: "13.0.1", ecosystem: "nuget" },
+    packageIdentity: { ecosystem: "nuget", name: "Newtonsoft.Json", version: "12.0.3", purl: "pkg:nuget/Newtonsoft.Json@12.0.3" },
+  });
+  const osv = sampleFinding({
+    id: "dep-osv",
+    fingerprint: "fp-dep-osv",
+    file: "Directory.Packages.props",
+    line: 5,
+    severity: "critical",
+    confidence: "high",
+    cvss: 9.0,
+    cve: ["CVE-2099-1234"],
+    ghsa: ["GHSA-1234-5678-90ab"],
+    cwe: [],
+    originalRuleId: "GHSA-1234-5678-90ab",
+    provenance: [{ tool: "osv-scanner", toolVersion: "2.3.0", toolRuleId: "GHSA-1234-5678-90ab" }],
+    package: { name: "Newtonsoft.Json", version: "12.0.3", fixedVersion: "13.0.1", ecosystem: "nuget" },
+    packageIdentity: { ecosystem: "nuget", name: "Newtonsoft.Json", version: "12.0.3", purl: "pkg:nuget/Newtonsoft.Json@12.0.3" },
+  });
+  const differentVersion = sampleFinding({
+    id: "dep-ver",
+    fingerprint: "fp-dep-ver",
+    file: "src/Legacy/Legacy.csproj",
+    line: 1,
+    severity: "high",
+    cve: ["CVE-2099-1234"],
+    cwe: [],
+    provenance: [{ tool: "trivy", toolVersion: "0.77.0", toolRuleId: "CVE-2099-1234" }],
+    package: { name: "Newtonsoft.Json", version: "11.0.2", fixedVersion: "13.0.1", ecosystem: "nuget" },
+    packageIdentity: { ecosystem: "nuget", name: "Newtonsoft.Json", version: "11.0.2" },
+  });
+  const differentEcosystem = sampleFinding({
+    id: "dep-eco",
+    fingerprint: "fp-dep-eco",
+    file: "package-lock.json",
+    line: 1,
+    severity: "high",
+    cve: ["CVE-2099-1234"],
+    cwe: [],
+    provenance: [{ tool: "trivy", toolVersion: "0.77.0", toolRuleId: "CVE-2099-1234" }],
+    package: { name: "Newtonsoft.Json", version: "12.0.3", fixedVersion: "13.0.1", ecosystem: "npm" },
+    packageIdentity: { ecosystem: "npm", name: "Newtonsoft.Json", version: "12.0.3" },
+  });
+
+  const correlated = correlateFindings([trivy, osv, differentVersion, differentEcosystem]);
+  assert.equal(correlated.findings.length, 3);
+  assert.equal(correlated.duplicateCount, 1);
+
+  const merged = correlated.findings.find(
+    (finding) => finding.package?.ecosystem === "nuget" && finding.package?.version === "12.0.3",
+  )!;
+  assert.ok(merged);
+  assert.equal(merged.severity, "critical");
+  assert.equal(merged.confidence, "high");
+  assert.equal(merged.cvss, 9.0);
+  assert.deepEqual(merged.cve, ["CVE-2099-1234"]);
+  assert.deepEqual(merged.ghsa, ["GHSA-1234-5678-90ab"]);
+  assert.deepEqual(merged.provenance.map((entry) => entry.tool).sort(), ["osv-scanner", "trivy"]);
+  assert.deepEqual(merged.provenance.map((entry) => entry.toolRuleId).sort(), ["CVE-2099-1234", "GHSA-1234-5678-90ab"]);
+  assert.equal(merged.packageIdentity?.purl, "pkg:nuget/Newtonsoft.Json@12.0.3");
+  assert.equal(merged.correlationKey, "dep|nuget|Newtonsoft.Json|12.0.3|CVE-2099-1234+GHSA-1234-5678-90ab");
+});
+
 // ── KEV enrichment ─────────────────────────────────────────────────────────
 
 test("KEV parser validates entries, drops prose and hashes the safe subset", () => {

@@ -132,8 +132,8 @@ function makeFinding(overrides: Partial<NormalizedFinding>): NormalizedFinding {
 // ── correlation ────────────────────────────────────────────────────────────
 
 test("correlation merges the same weakness and keeps both tools", () => {
-  const a = makeFinding({ id: "a", fingerprint: "a", severity: "medium" });
-  const b = makeFinding({ id: "b", fingerprint: "b", severity: "high", provenance: [{ tool: "semgrep", toolVersion: "1", toolRuleId: "Y" }] });
+  const a = makeFinding({ id: "a", fingerprint: "a", severity: "medium", provenance: [{ tool: "trivy", toolVersion: "1", toolRuleId: "XSS-001" }] });
+  const b = makeFinding({ id: "b", fingerprint: "b", severity: "high", provenance: [{ tool: "semgrep", toolVersion: "1", toolRuleId: "XSS-002" }] });
   const result = correlateFindings([a, b]);
   assert.equal(result.findings.length, 1);
   assert.equal(result.findings[0].severity, "high");
