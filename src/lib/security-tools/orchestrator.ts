@@ -805,9 +805,12 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           resumeStageIds: resumedStageIds,
           resumedArchitecture,
           transport: options.aiTransport,
-          maxInputTokens: 12_000,
+          maxInputTokens: 500_000,
           maxOutputTokens: 3_000,
           countInputTokens: async (system: string, user: string) => {
+            if (!process.env.GEMINI_API_KEY?.trim()) {
+              return Math.ceil((system.length + user.length) / 4);
+            }
             const { geminiCountTokens } = await import("../reviewer-core/provider-transport.ts");
             const model = process.env.GEMINI_MODEL?.trim() || (await import("../reviewer-core/gemini-model.ts")).DEFAULT_GEMINI_MODEL;
             const result = await geminiCountTokens({ model, system, user });
@@ -818,7 +821,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           maxRequests: options.aiMaxRequests,
           maxDurationMs: options.aiMaxDurationMs,
           maxTokens: options.aiMaxTokens,
-          maxContextTokens: options.aiMaxContextTokens ?? 6_000,
+          maxContextTokens: options.aiMaxContextTokens ?? 128_000,
           reservedOutputTokens: options.aiReservedOutputTokens,
           promptOverheadTokens: options.aiPromptOverheadTokens,
           chunkOverlapLines: options.aiChunkOverlapLines,

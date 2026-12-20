@@ -26,6 +26,7 @@ import { sendProviderRequest } from "../reviewer-core/provider-transport.ts";
 import { buildFinding, toRelativePath } from "./normalize.ts";
 import type { NormalizedFinding } from "./types.ts";
 import type { StageRecord } from "./local-journal.ts";
+import { acquireRunLock, releaseRunLock } from "./run-lock.ts";
 import {
   buildRepositoryContextIndex,
   estimateContextTokens,
@@ -173,6 +174,10 @@ export interface AiContextBatchRecord {
   contextHash: string | null;
 }
 
+function resolveJournalRoot(options: AiAnalysisOptions): string {
+  return options.journalRoot ?? process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs");
+}
+
 export interface AiAnalysisOptions {
   targetDir: string;
   /** Must be true; the caller proves the operator authorized transmission. */
@@ -192,6 +197,8 @@ export interface AiAnalysisOptions {
   maxTokens?: number;
   /** Run ID for budget ledger persistence. */
   runId?: string;
+  /** Journal root directory for budget ledger persistence. */
+  journalRoot?: string;
   /** Cumulative input token budget for the entire run (default 12,000). */
   maxInputTokens?: number;
   /** Cumulative output token budget for the entire run (default 3,000). */
@@ -992,6 +999,17 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     result.error = "AI analysis requires explicit authorization for source-code transmission";
     return result;
   }
+  // Acquire cross-process lock for this Run ID
+  let runLock: { pid: number; hostname: string; acquiredAt: string; runId: string } | null = null;
+  if (options.runId) {
+    try {
+      runLock = acquireRunLock(options.runId);
+    } catch (err) {
+      result.status = "failed";
+      result.error = err instanceof Error ? err.message : String(err);
+      return result;
+    }
+  }
   // Restore budget from durable ledger if resuming
   const maxInputTokensVal = Math.max(1, Math.floor(options.maxInputTokens ?? 12_000));
   const maxOutputTokensVal = Math.max(1, Math.floor(options.maxOutputTokens ?? 3_000));
@@ -1000,7 +1018,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   let inputBudgetExhaustedVal = false;
   let outputBudgetExhaustedVal = false;
   if (options.runId) {
-    const ledgerPath = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+    const ledgerPath = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
     if (existsSync(ledgerPath)) {
       try {
         const existing = JSON.parse(readFileSync(ledgerPath, "utf8"));
@@ -1074,14 +1092,14 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
     // Reserve input
     inputTokensUsedVal += countedInput;
-    const boundedMaxOutput = Math.min(remainingOutput, request.maxOutputTokens ?? remainingOutput);
+    const boundedMaxOutput = Math.min(remainingOutput, request.maxOutputTokens ?? 256);
     const boundedRequest: AiTransportRequest = {
       ...request,
       maxOutputTokens: boundedMaxOutput,
     };
     // Ledger persistence (reservation before dispatch)
     if (options.runId) {
-      const ledgerPath = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+      const ledgerPath = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
       let ledger: any = null;
       try {
         if (existsSync(ledgerPath)) {
@@ -1124,7 +1142,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         timestamp: new Date().toISOString(),
         completedAt: null,
       });
-      mkdirSync(join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId), { recursive: true });
+      mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
       const tmpPath = ledgerPath + "." + process.pid + ".tmp";
       writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
       renameSync(tmpPath, ledgerPath);
@@ -1132,21 +1150,22 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     const answer = await transport(boundedRequest);
     if (typeof answer === "string") {
       lastExecution = null;
-      outputTokensUsedVal += boundedMaxOutput;
+      const estimatedOutput = Math.ceil(answer.length / 3);
+      outputTokensUsedVal += estimatedOutput;
       if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
-      // Settle ledger for string responses (conservative: full reservation)
+      // Settle ledger for string responses (estimated actual tokens)
       if (options.runId) {
-        const ledgerPath2 = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+        const ledgerPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
         if (existsSync(ledgerPath2)) {
           const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
           const lastEntry = ledger.entries[ledger.entries.length - 1];
           if (lastEntry) {
-            lastEntry.actualOutputTokens = boundedMaxOutput;
+            lastEntry.actualOutputTokens = Math.ceil(answer.length / 3);
             lastEntry.status = "completed";
             lastEntry.completedAt = new Date().toISOString();
           }
-          ledger.cumulativeOutputUsed += boundedMaxOutput;
-          mkdirSync(join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId), { recursive: true });
+          ledger.cumulativeOutputUsed += Math.ceil(answer.length / 3);
+          mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
           const tmpPath = ledgerPath2 + "." + process.pid + ".tmp";
           writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
           renameSync(tmpPath, ledgerPath2);
@@ -1173,7 +1192,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
     // Settle ledger
     if (options.runId) {
-      const ledgerPath2 = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+      const ledgerPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
       if (existsSync(ledgerPath2)) {
         const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
         const lastEntry = ledger.entries[ledger.entries.length - 1];
@@ -1981,5 +2000,6 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const nonUserDeferred = result.coverage.deferredFiles.some((entry) => entry.reason !== "user-deferred");
   if (result.status === "completed" && (result.coverage.pendingFiles.length > 0 || nonUserDeferred)) result.status = "partial";
   if (failed.length > 0 && !result.error) result.error = failed[0].error;
+  if (runLock && options.runId) releaseRunLock(options.runId, runLock);
   return result;
 }
