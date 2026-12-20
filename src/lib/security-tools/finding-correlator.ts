@@ -158,6 +158,7 @@ const FAMILY_PATTERNS: Array<{ family: string; patterns: RegExp[] }> = [
       /os[-_ ]?command/i,
       /shell[-_ ]?(?:exec|command|string|injection)/i,
       /sec-injection-dotnet-process-shell/i,
+      /sec-cmdi-/i,
       /child[-_ ]?process[-_ ]?shell/i,
     ],
   },
@@ -175,7 +176,7 @@ const FAMILY_PATTERNS: Array<{ family: string; patterns: RegExp[] }> = [
   },
   {
     family: "ssrf",
-    patterns: [/\bssrf\b/i, /server[-_ ]?side[-_ ]?request/i],
+    patterns: [/\bssrf\b/i, /sec-ssrf-/i, /server[-_ ]?side[-_ ]?request/i],
   },
   {
     family: "xss",

@@ -1,0 +1,147 @@
+{
+  "schema": "codrevia.ecosystem-expansion-expectations.v1",
+  "description": "Hand-authored Ground Truth for Codrevia-owned Phase 5 Python and JavaScript/TypeScript cross-file fixtures. Stored outside the scanned project directories and never sent to AI.",
+  "ecosystems": [
+    {
+      "name": "python",
+      "vulnerableRoot": "fixtures/python/vulnerable",
+      "fixedRoot": "fixtures/python/fixed",
+      "vulnerabilities": [
+        {
+          "id": "python-cross-file-ssrf",
+          "category": "SSRF",
+          "cwe": "CWE-918",
+          "file": "services/order_service.py",
+          "ruleId": "sec-dataflow-python-ssrf",
+          "pathFiles": [
+            "controllers/order_controller.py",
+            "services/order_service.py"
+          ]
+        },
+        {
+          "id": "python-cross-file-command-injection",
+          "category": "Command Injection",
+          "cwe": "CWE-78",
+          "file": "services/order_service.py",
+          "ruleId": "sec-dataflow-python-command-injection",
+          "pathFiles": [
+            "controllers/order_controller.py",
+            "services/order_service.py"
+          ]
+        },
+        {
+          "id": "python-cross-file-path-traversal",
+          "category": "Path Traversal",
+          "cwe": "CWE-22",
+          "file": "services/report_repository.py",
+          "ruleId": "sec-dataflow-python-path-traversal",
+          "pathFiles": [
+            "controllers/order_controller.py",
+            "services/order_service.py",
+            "services/report_repository.py"
+          ]
+        },
+        {
+          "id": "python-cross-file-sql-injection",
+          "category": "SQL Injection",
+          "cwe": "CWE-89",
+          "file": "services/order_service.py",
+          "ruleId": "sec-dataflow-python-sql-injection",
+          "pathFiles": [
+            "controllers/order_controller.py",
+            "services/order_service.py"
+          ]
+        },
+        {
+          "id": "python-cross-file-deserialization",
+          "category": "Unsafe Deserialization",
+          "cwe": "CWE-502",
+          "file": "services/order_service.py",
+          "ruleId": "sec-dataflow-python-deserialization",
+          "pathFiles": [
+            "controllers/order_controller.py",
+            "services/order_service.py"
+          ]
+        }
+      ],
+      "fixedGuards": [
+        { "category": "SSRF", "file": "services/order_service.py", "guard": "ALLOWED_HOSTS allowlist + pre-request host lookup" },
+        { "category": "Command Injection", "file": "services/order_service.py", "guard": "fixed executable list + shell=False" },
+        { "category": "Path Traversal", "file": "services/report_repository.py", "guard": "realpath + directory-boundary prefix check" },
+        { "category": "SQL Injection", "file": "services/order_service.py", "guard": "placeholder SQL with separate parameter tuple" },
+        { "category": "Unsafe Deserialization", "file": "services/order_service.py", "guard": "JSON parser instead of pickle" }
+      ]
+    },
+    {
+      "name": "js-ts",
+      "vulnerableRoot": "fixtures/js-ts/vulnerable",
+      "fixedRoot": "fixtures/js-ts/fixed",
+      "vulnerabilities": [
+        {
+          "id": "js-cross-file-ssrf",
+          "category": "SSRF",
+          "cwe": "CWE-918",
+          "file": "src/services/orderService.ts",
+          "ruleId": "sec-dataflow-javascript-ssrf",
+          "pathFiles": [
+            "src/controllers/orderController.ts",
+            "src/services/orderService.ts"
+          ]
+        },
+        {
+          "id": "js-cross-file-command-injection",
+          "category": "Command Injection",
+          "cwe": "CWE-78",
+          "file": "src/services/orderService.ts",
+          "ruleId": "sec-dataflow-javascript-command-injection",
+          "pathFiles": [
+            "src/controllers/orderController.ts",
+            "src/services/orderService.ts"
+          ]
+        },
+        {
+          "id": "js-cross-file-path-traversal",
+          "category": "Path Traversal",
+          "cwe": "CWE-22",
+          "file": "src/services/reportRepository.ts",
+          "ruleId": "sec-dataflow-javascript-path-traversal",
+          "pathFiles": [
+            "src/controllers/orderController.ts",
+            "src/services/orderService.ts",
+            "src/services/reportRepository.ts"
+          ]
+        },
+        {
+          "id": "js-cross-file-sql-injection",
+          "category": "SQL Injection",
+          "cwe": "CWE-89",
+          "file": "src/services/reportRepository.ts",
+          "ruleId": "sec-dataflow-javascript-sql-injection",
+          "pathFiles": [
+            "src/controllers/orderController.ts",
+            "src/services/orderService.ts",
+            "src/services/reportRepository.ts"
+          ]
+        },
+        {
+          "id": "js-cross-file-deserialization",
+          "category": "Unsafe Deserialization",
+          "cwe": "CWE-502",
+          "file": "src/services/orderService.ts",
+          "ruleId": "sec-dataflow-javascript-deserialization",
+          "pathFiles": [
+            "src/controllers/orderController.ts",
+            "src/services/orderService.ts"
+          ]
+        }
+      ],
+      "fixedGuards": [
+        { "category": "SSRF", "file": "src/services/orderService.ts", "guard": "URL host allowlist check before request" },
+        { "category": "Command Injection", "file": "src/services/orderService.ts", "guard": "execFile fixed executable + argument array" },
+        { "category": "Path Traversal", "file": "src/services/reportRepository.ts", "guard": "path.resolve + directory-boundary prefix check" },
+        { "category": "SQL Injection", "file": "src/services/reportRepository.ts", "guard": "placeholder SQL with separate parameter array" },
+        { "category": "Unsafe Deserialization", "file": "src/services/orderService.ts", "guard": "JSON.parse instead of unsafe unserialize" }
+      ]
+    }
+  ]
+}

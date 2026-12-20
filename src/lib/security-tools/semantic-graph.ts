@@ -10,6 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { buildDotnetSecurityContext, type DotnetSecurityContext } from "./dotnet-context.ts";
+import { analyzeEcosystemGraph } from "./ecosystem-dataflow.ts";
 
 export const SEMANTIC_GRAPH_SCHEMA = "codrevia.semantic-project-graph.v1" as const;
 export const SEMANTIC_GRAPH_VERSION = 1 as const;
@@ -49,7 +50,9 @@ export interface GraphEndpoint {
   method: string;
   route: string | null;
   httpMethod: string | null;
-  kind: "controller" | "minimal-api";
+  kind: "controller" | "minimal-api" | "python-route" | "express-route" | "nextjs-route";
+  language?: "csharp" | "python" | "javascript" | "typescript";
+  framework?: string | null;
   attributes: string[];
   inheritedAttributes: string[];
   effectiveAuthorization: "authorize" | "allow-anonymous" | "none" | "unknown";
@@ -60,7 +63,7 @@ export interface GraphEndpoint {
 
 export interface GraphSymbol {
   id: string;
-  kind: "class" | "interface" | "record" | "struct" | "enum";
+  kind: "class" | "interface" | "record" | "struct" | "enum" | "function";
   name: string;
   namespace: string | null;
   file: string;
@@ -1217,8 +1220,47 @@ export function buildSemanticProjectGraph(files: SourceFile[], generatedAt = new
     }, edge.confidence);
   }
 
+  // Python and JavaScript/TypeScript additions (additive; .NET-only projects keep identical graph output).
+  const ecosystemGraph = analyzeEcosystemGraph(files);
+  for (const symbol of ecosystemGraph.symbols) {
+    symbols.push({
+      id: `${symbol.file}::${symbol.name}`,
+      kind: symbol.kind === "class" ? "class" : "function",
+      name: symbol.name,
+      namespace: null,
+      file: symbol.file,
+      line: symbol.line,
+      baseTypes: symbol.baseTypes,
+      attributes: symbol.attributes,
+      project: null,
+    });
+  }
+  for (const endpoint of ecosystemGraph.endpoints) {
+    endpoints.push({
+      id: `${endpoint.file}:${endpoint.line}:${endpoint.method}`,
+      file: endpoint.file,
+      line: endpoint.line,
+      method: endpoint.method,
+      route: endpoint.route,
+      httpMethod: endpoint.httpMethod,
+      kind: endpoint.kind,
+      language: endpoint.language,
+      framework: endpoint.framework,
+      attributes: [],
+      inheritedAttributes: [],
+      effectiveAuthorization: endpoint.effectiveAuthorization,
+      authEvidence: endpoint.authEvidence,
+      parameters: endpoint.parameters,
+      project: null,
+    });
+  }
+  for (const rel of ecosystemGraph.relationships) {
+    addRel(rel.from, rel.to, rel.target, rel.type, rel.provenance, rel.confidence, rel.limitations);
+  }
+
   // Unresolved relationships from the legacy context are preserved, never guessed.
   const unresolved: SemanticGraph["unresolved"] = [];
+  for (const entry of ecosystemGraph.unresolved) unresolved.push(entry);
   for (const project of projects) {
     for (const note of project.unresolved) unresolved.push({ file: project.path, target: note, relation: "project-dependency", reason: note });
   }
@@ -1242,7 +1284,8 @@ export function buildSemanticProjectGraph(files: SourceFile[], generatedAt = new
     return true;
   });
 
-  const methodCount = parsed.reduce((sum, file) => sum + file.methods.length, 0);
+  const methodCount = parsed.reduce((sum, file) => sum + file.methods.length, 0)
+    + ecosystemGraph.symbols.filter((symbol) => symbol.kind === "function").length;
   const stats = {
     files: files.length,
     projects: projects.length,
@@ -1260,6 +1303,7 @@ export function buildSemanticProjectGraph(files: SourceFile[], generatedAt = new
     "Unresolved relationships are listed explicitly and are never replaced by filename guesses.",
     "Method bodies and calls are matched lexically; extension methods, reflection, generated code and cross-assembly symbols may be missing.",
     "Middleware ordering and endpoint authorization effectiveness are recorded as evidence, not proven at runtime.",
+    ...(ecosystemGraph.analyzedFiles > 0 ? ecosystemGraph.limitations : []),
   ];
   const fingerprint = sha256(JSON.stringify({
     version: SEMANTIC_GRAPH_VERSION,

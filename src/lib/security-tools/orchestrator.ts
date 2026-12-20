@@ -42,6 +42,7 @@ import { correlateFindings } from "./finding-correlator.ts";
 import { mapWithConcurrency, planConcurrency, snapshotResources } from "./resource-manager.ts";
 import { LocalJournal, readJournal, checkResumeCompatibility, defaultJournalRoot, type StageArchitecture } from "./local-journal.ts";
 import { AI_PROMPT_VERSION, type AiTransport, type AiAnalysisResult } from "./ai-analysis.ts";
+import { reconcileAiFindings, type AiReconciliationResult } from "./ai-reconciliation.ts";
 import { runProcess } from "./process-runner.ts";
 import { buildFinding } from "./normalize.ts";
 import { computeWorkspaceSnapshot, databaseRevisionFingerprint } from "./scan-snapshot.ts";
@@ -49,6 +50,7 @@ import { buildScanCoverageManifest, applyCoverageOutcome } from "./coverage.ts";
 import { buildRepositoryContextIndex, type RepositoryContextIndex } from "./ai-context.ts";
 import { buildSemanticProjectGraph, type SemanticGraph } from "./semantic-graph.ts";
 import { analyzeDotnetDataflow, dataflowFindingsToNormalized, type DataflowAssessment, type DataflowResult } from "./taint-analysis.ts";
+import { analyzeEcosystemDataflow, mergeDataflowResults } from "./ecosystem-dataflow.ts";
 import { applyNuGetReachability, buildNuGetDependencyGraph, type NuGetDependencyGraph } from "./nuget.ts";
 import { atomicWriteJson } from "./sync-receipt.ts";
 
@@ -93,6 +95,11 @@ export interface ScanOptions {
   aiMaxRequests?: number;
   aiMaxDurationMs?: number;
   aiMaxTokens?: number;
+  /** Model context budget for deterministic AI context construction. */
+  aiMaxContextTokens?: number;
+  aiReservedOutputTokens?: number;
+  aiPromptOverheadTokens?: number;
+  aiChunkOverlapLines?: number;
   /** Explicitly let the operator defer remaining eligible files at a budget stop. */
   aiDeferRemaining?: boolean;
   onProgress?: (event: { batchId: string; status: string; message?: string }) => void;
@@ -294,7 +301,9 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     analysisIndex = buildRepositoryContextIndex(targetDir);
     const graphFiles = analysisIndex.files.map((file) => ({ path: file.path, content: file.content }));
     semanticGraph = buildSemanticProjectGraph(graphFiles);
-    dataflow = analyzeDotnetDataflow(graphFiles);
+    const dotnetDataflow = analyzeDotnetDataflow(graphFiles);
+    const ecosystemDataflow = analyzeEcosystemDataflow(graphFiles);
+    dataflow = mergeDataflowResults(dotnetDataflow, ecosystemDataflow);
     dependencyGraph = buildNuGetDependencyGraph(graphFiles);
     dataflowFindings = dataflowFindingsToNormalized(targetDir, dataflow);
     if (semanticGraph.stats.unresolvedRelationships > 0) {
@@ -390,7 +399,13 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       if (stage.id === "ai:architecture") return false;
       if (stage.type !== "module" && stage.type !== "investigation") return false;
       if (!stage.fileHashes || Object.keys(stage.fileHashes).length !== stage.files.length) return false;
-      return stage.files.every((file) => currentHashes.has(file) && currentHashes.get(file) === stage.fileHashes?.[file]);
+      if (!stage.files.every((file) => currentHashes.has(file) && currentHashes.get(file) === stage.fileHashes?.[file])) return false;
+      if (stage.contextFileHashes) {
+        for (const [file, hash] of Object.entries(stage.contextFileHashes)) {
+          if (!currentHashes.has(file) || currentHashes.get(file) !== hash) return false;
+        }
+      }
+      return true;
     });
     if (compatibility.snapshotChanged) {
       resumedBatches = new Set([...resumedBatches].filter((id) => !/^(?:native|external|correlation):/.test(id)));
@@ -764,6 +779,10 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           maxRequests: options.aiMaxRequests,
           maxDurationMs: options.aiMaxDurationMs,
           maxTokens: options.aiMaxTokens,
+          maxContextTokens: options.aiMaxContextTokens,
+          reservedOutputTokens: options.aiReservedOutputTokens,
+          promptOverheadTokens: options.aiPromptOverheadTokens,
+          chunkOverlapLines: options.aiChunkOverlapLines,
           explicitDeferRemaining: options.aiDeferRemaining,
           semanticGraph,
           dataflow,
@@ -864,7 +883,35 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         supportingEvidence: assessment.supportingEvidence ?? [],
         contradictingEvidence: assessment.contradictingEvidence ?? [],
       };
-      if (finding.aiAssessment.status === "not-exploitable") finding.validation = "potential";
+      // AI assessment is additive metadata only: deterministic validation is never downgraded.
+    }
+  }
+
+  let aiReconciliation: AiReconciliationResult | null = null;
+  if (finalAiResult) {
+    // Deterministic-only pipeline result used to restore deterministic truth and
+    // to prove that AI output did not discard or downgrade any deterministic finding.
+    const deterministicRaw = allFindings.filter((finding) => finding.source !== "ai");
+    let deterministicCorrelated = enrichLocally(correlateFindings(deterministicRaw).findings);
+    if (dependencyGraph) deterministicCorrelated = applyNuGetReachability(deterministicCorrelated, dependencyGraph);
+    if (dataflow && dataflow.assessments.length > 0) {
+      deterministicCorrelated = deterministicCorrelated.filter((finding) =>
+        !dataflow!.assessments.some((assessment) => findingGuardedByAssessment(finding, assessment, targetDir)));
+    }
+    aiReconciliation = reconcileAiFindings({
+      deterministicFindings: deterministicCorrelated,
+      correlatedFindings: correlated,
+      aiFindings: finalAiResult.findings,
+      assessments: finalAiResult.assessments,
+      droppedFindings: finalAiResult.droppedFindings,
+      investigations: finalAiResult.investigations,
+    });
+    correlated = aiReconciliation.findings;
+    if (aiReconciliation.conflicts.length > 0) {
+      limitations.push(`AI/deterministic disagreement: ${aiReconciliation.conflicts.length} conflict(s) recorded; deterministic findings were preserved`);
+    }
+    if (aiReconciliation.rejected.length > 0) {
+      limitations.push(`${aiReconciliation.rejected.length} AI finding(s) rejected or consolidated; deterministic findings are unchanged`);
     }
   }
 
@@ -872,6 +919,24 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     if (semanticGraph) atomicWriteJson(join(journal.dir, "semantic-graph.json"), semanticGraph);
     if (dataflow) atomicWriteJson(join(journal.dir, "dataflow.json"), dataflow);
     if (dependencyGraph) atomicWriteJson(join(journal.dir, "dependencies.json"), dependencyGraph);
+    if (finalAiResult) {
+      atomicWriteJson(join(journal.dir, "ai-context-manifest.json"), {
+        model: finalAiResult.model,
+        at: new Date().toISOString(),
+        budget: finalAiResult.context.budget,
+        batches: finalAiResult.context.batches,
+        excluded: finalAiResult.context.excluded,
+        deferred: finalAiResult.context.deferred,
+        truncatedFiles: finalAiResult.context.truncatedFiles,
+        unresolvedRelationships: finalAiResult.context.unresolvedRelationships,
+        coverage: {
+          totals: finalAiResult.coverage.totals,
+          unaccountedFiles: finalAiResult.coverage.unaccountedFiles,
+          dispositions: finalAiResult.coverage.dispositions,
+        },
+      });
+    }
+    if (aiReconciliation) atomicWriteJson(join(journal.dir, "ai-reconciliation.json"), aiReconciliation);
   } catch {
     // Non-fatal: artifact export failed but run summary still carries them.
   }
@@ -984,8 +1049,12 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
             hypotheses: finalAiResult.hypotheses as unknown as Array<Record<string, unknown>>,
             contextRetrievals: finalAiResult.contextRetrievals as unknown as Array<Record<string, unknown>>,
             investigations: finalAiResult.investigations as unknown as Array<Record<string, unknown>>,
+            assessments: finalAiResult.assessments as unknown as Array<Record<string, unknown>>,
+            coverage: finalAiResult.coverage as unknown as Record<string, unknown>,
+            contextBatches: finalAiResult.context.batches as unknown as Array<Record<string, unknown>>,
           },
         }
       : {}),
+    ...(aiReconciliation ? { aiReconciliation } : {}),
   };
 }
