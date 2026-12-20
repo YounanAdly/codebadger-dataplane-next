@@ -1025,10 +1025,22 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         if (existing.configuredLimits.inputTokens !== maxInputTokensVal || existing.configuredLimits.outputTokens !== maxOutputTokensVal) {
           throw new Error("budget limit mismatch on resume");
         }
-        inputTokensUsedVal = existing.cumulativeInputUsed ?? 0;
-        outputTokensUsedVal = existing.cumulativeOutputUsed ?? 0;
-        inputBudgetExhaustedVal = existing.inputBudgetExhausted ?? false;
-        outputBudgetExhaustedVal = existing.outputBudgetExhausted ?? false;
+        const resumedSet = new Set(options.resumeStageIds ?? []);
+        // Recalculate budget from reused stages only
+        let calcInput = 0;
+        let calcOutput = 0;
+        if (Array.isArray(existing.entries)) {
+          for (const entry of existing.entries) {
+            if (entry.status === "completed" && entry.stageId && resumedSet.has(entry.stageId)) {
+              calcInput += typeof entry.countedInputTokens === "number" ? entry.countedInputTokens : 0;
+              calcOutput += typeof entry.actualOutputTokens === "number" ? entry.actualOutputTokens : (typeof entry.reservedOutputTokens === "number" ? entry.reservedOutputTokens : 0);
+            }
+          }
+        }
+        inputTokensUsedVal = calcInput;
+        outputTokensUsedVal = calcOutput;
+        inputBudgetExhaustedVal = false;
+        outputBudgetExhaustedVal = false;
       } catch (err) {
         result.status = "failed";
         result.error = err instanceof Error ? err.message : String(err);
