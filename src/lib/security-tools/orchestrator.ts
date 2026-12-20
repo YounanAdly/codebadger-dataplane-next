@@ -805,7 +805,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           resumeStageIds: resumedStageIds,
           resumedArchitecture,
           transport: options.aiTransport,
-          maxInputTokens: 500_000,
+          maxInputTokens: 2_000_000,
           maxOutputTokens: 3_000,
           countInputTokens: async (system: string, user: string) => {
             if (!process.env.GEMINI_API_KEY?.trim()) {
