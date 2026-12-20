@@ -216,6 +216,8 @@ export interface AiAnalysisOptions {
   semanticGraph?: SemanticGraph | null;
   dataflow?: DataflowResult | null;
   dependencyGraph?: NuGetDependencyGraph | null;
+  /** Use semantic/dataflow evidence to group connected files into AI module batches; default true. */
+  useGraphForBatching?: boolean;
 }
 
 export interface AiCoverage {
@@ -743,6 +745,29 @@ function outgoingRelatedContext(
   return relatedContextSnippets(context, batchFiles).filter((entry) => outgoing.has(entry.path));
 }
 
+function relatedPromptContext(
+  context: DotnetSecurityContext | null,
+  batchFiles: string[],
+  semanticGraph?: SemanticGraph | null,
+) {
+  if (!context) return [];
+  const fileSet = new Set(batchFiles);
+  const outgoing = new Set<string>();
+  const IGNORED = new Set(["contains-file", "project-reference", "route-to"]);
+  for (const rel of semanticGraph?.relationships ?? []) {
+    if (!rel.resolved || !rel.to || IGNORED.has(rel.type)) continue;
+    if (rel.type === "injects" && /dbcontext/i.test(rel.to)) continue;
+    if (fileSet.has(rel.from) && !fileSet.has(rel.to)) outgoing.add(rel.to);
+    if (fileSet.has(rel.to) && !fileSet.has(rel.from)) outgoing.add(rel.from);
+  }
+  for (const edge of context.edges) {
+    if (!edge.to) continue;
+    if (fileSet.has(edge.from) && !fileSet.has(edge.to)) outgoing.add(edge.to);
+    if (fileSet.has(edge.to) && !fileSet.has(edge.from)) outgoing.add(edge.from);
+  }
+  return relatedContextSnippets(context, batchFiles).filter((entry) => outgoing.has(entry.path));
+}
+
 function modulePrompt(
   batch: ContextBatch,
   architecture: AiArchitecture | null,
@@ -750,7 +775,7 @@ function modulePrompt(
   semanticGraph?: SemanticGraph | null,
   dataflow?: DataflowResult | null,
 ): string {
-  const related = outgoingRelatedContext(context, batch.files, semanticGraph);
+  const related = relatedPromptContext(context, batch.files, semanticGraph);
   const fileSet = new Set(batch.files);
   const graphRelations = (semanticGraph?.relationships ?? [])
     .filter((rel) => fileSet.has(rel.from) || (rel.to !== null && fileSet.has(rel.to)))
@@ -778,6 +803,7 @@ function modulePrompt(
     "A helper or attribute name does not prove authorization; require evidence of the check, user/resource identity, and ownership/tenant predicate.",
     "For each serious issue, state the source-to-sink path, guards checked, supporting and contradicting evidence, and an honest verification status.",
     "If you need another file or line to verify a hypothesis, add bounded contextRequests (max 4) to your JSON response; do not request whole files.",
+    `Files: ${batch.files.join(", ")}`,
     "Investigation context manifest (exact files, line ranges and selection reasons):",
     ...batch.entries.map((entry) => `- ${entry.file} lines ${entry.ranges.map((range) => `${range.start}-${range.end}`).join(",")} [${entry.role}]${entry.truncated ? " [truncated]" : ""} why=${entry.reason}`),
     `Context groups: ${batch.groups.map((group) => `${group.kind}: ${group.reason}`).join(" | ") || "none"}`,
@@ -823,6 +849,7 @@ function investigationPrompt(
     "Also report any additional vulnerability in the same code path, with source-to-sink evidence.",
     'Reply as JSON: {"assessments":[{"file":"...","line":1,"status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","reason":"...","supportingEvidence":["..."],"contradictingEvidence":["..."]}],"findings":[...],"hypotheses":[...],"contextRequests":[]}',
     "",
+    `Files: ${batch.files.join(", ")}`,
     "Investigation context manifest (exact files, line ranges and selection reasons):",
     ...batch.entries.map((entry) => `- ${entry.file} lines ${entry.ranges.map((range) => `${range.start}-${range.end}`).join(",")} [${entry.role}]${entry.truncated ? " [truncated]" : ""} why=${entry.reason}`),
     `Estimated input tokens: ${batch.estimatedTokens}; context budget tokens: ${batch.budgetTokens}.`,
@@ -974,6 +1001,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     maxTotalFiles: options.maxTotalFiles,
     semanticGraph: options.semanticGraph ?? null,
     dataflow: options.dataflow ?? null,
+    useGraphForBatching: options.useGraphForBatching,
     localFindings: options.localFindings,
     maxContextTokens: options.maxContextTokens,
     reservedOutputTokens: options.reservedOutputTokens,

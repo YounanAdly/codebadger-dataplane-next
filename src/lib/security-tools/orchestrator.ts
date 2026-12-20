@@ -786,6 +786,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           explicitDeferRemaining: options.aiDeferRemaining,
           semanticGraph,
           dataflow,
+          useGraphForBatching: false,
           dependencyGraph,
           commitSha,
           profile,

@@ -305,6 +305,8 @@ export interface ContextPlanOptions {
   /** Repository relationship evidence used for dependency-aware grouping. */
   semanticGraph?: SemanticGraph | null;
   dataflow?: DataflowResult | null;
+  /** Use semantic/dataflow evidence to group connected files into batches; default true. */
+  useGraphForBatching?: boolean;
   /** Existing deterministic findings, used to prioritize and explain selection. */
   localFindings?: Array<{ file: string; line?: number; title?: string; cwe?: string[] }>;
   /** Model context window budget (input + reserved output). */
@@ -364,8 +366,8 @@ const ROLE_ORDER: Record<string, number> = {
 
 const ROLE_SCORE: Record<string, number> = {
   "security-control": 100, endpoint: 95, "http-client": 90, deserialization: 90,
-  "file-process": 90, repository: 85, service: 75, configuration: 70, dto: 65,
-  source: 50, other: 25, test: 10,
+  "file-process": 90, repository: 85, service: 75, configuration: 70,
+  source: 50, dto: 50, other: 25, test: 10,
 };
 
 function normalizePathList(paths: string[]): string[] {
@@ -438,8 +440,9 @@ export function planContextCoverage(
   const maxTotalFiles = Math.max(1, options.maxTotalFiles ?? 10_000);
   const overlap = Math.max(0, Math.min(64, Math.floor(options.chunkOverlapLines ?? 12)));
 
-  const graph = options.semanticGraph ?? null;
-  const dataflow = options.dataflow ?? null;
+  const useGraphForBatching = options.useGraphForBatching !== false;
+  const graph = useGraphForBatching ? (options.semanticGraph ?? null) : null;
+  const dataflow = useGraphForBatching ? (options.dataflow ?? null) : null;
   const localFindings = options.localFindings ?? [];
   const filesByPath = new Map(index.files.map((file) => [file.path, file]));
 
