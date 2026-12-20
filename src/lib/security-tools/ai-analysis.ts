@@ -1026,19 +1026,22 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
           throw new Error("budget limit mismatch on resume");
         }
         const resumedSet = new Set(options.resumeStageIds ?? []);
-        // Recalculate budget from reused stages only
-        let calcInput = 0;
-        let calcOutput = 0;
-        if (Array.isArray(existing.entries)) {
+        if (resumedSet.size > 0 && Array.isArray(existing.entries)) {
+          // Recalculate budget from reused stages only
+          let calcInput = 0;
+          let calcOutput = 0;
           for (const entry of existing.entries) {
             if (entry.status === "completed" && entry.stageId && resumedSet.has(entry.stageId)) {
               calcInput += typeof entry.countedInputTokens === "number" ? entry.countedInputTokens : 0;
               calcOutput += typeof entry.actualOutputTokens === "number" ? entry.actualOutputTokens : (typeof entry.reservedOutputTokens === "number" ? entry.reservedOutputTokens : 0);
             }
           }
+          inputTokensUsedVal = calcInput;
+          outputTokensUsedVal = calcOutput;
+        } else {
+          inputTokensUsedVal = existing.cumulativeInputUsed ?? 0;
+          outputTokensUsedVal = existing.cumulativeOutputUsed ?? 0;
         }
-        inputTokensUsedVal = calcInput;
-        outputTokensUsedVal = calcOutput;
         inputBudgetExhaustedVal = false;
         outputBudgetExhaustedVal = false;
       } catch (err) {
