@@ -496,6 +496,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     tool: ToolId | null,
     execute: () => Promise<{ findings: NormalizedFinding[]; warnings?: string[]; error?: string | null }>,
     persistFindings = true,
+    eventFindingsCount?: number,
   ) => {
     const batch = emptyBatch(id, kind, tool);
     batches.push(batch);
@@ -529,7 +530,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       batch.durationMs = Date.parse(batch.completedAt) - Date.parse(batch.startedAt);
       allFindings.push(...result.findings);
       completedFindings.set(id, result.findings);
-      journal.completeBatch(batch, persistFindings ? result.findings : []);
+      journal.completeBatch(batch, persistFindings ? result.findings : [], eventFindingsCount ?? result.findings.length);
       report(batch, "completed");
     } catch (error) {
       batch.status = "failed";
@@ -917,6 +918,9 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   }
 
   try {
+    // Persist canonical (correlated) findings as the authoritative result set.
+    // Raw scanner findings remain in their individual batch files for diagnostics.
+    atomicWriteJson(join(journal.dir, "canonical-findings.json"), correlated);
     if (semanticGraph) atomicWriteJson(join(journal.dir, "semantic-graph.json"), semanticGraph);
     if (dataflow) atomicWriteJson(join(journal.dir, "dataflow.json"), dataflow);
     if (dependencyGraph) atomicWriteJson(join(journal.dir, "dependencies.json"), dependencyGraph);

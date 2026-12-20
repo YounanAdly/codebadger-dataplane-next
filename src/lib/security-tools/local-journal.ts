@@ -229,7 +229,7 @@ export class LocalJournal {
     atomicWrite(join(this.dir, "batches", `${batchId}.json`), JSON.stringify(findings, null, 2) + "\n");
   }
 
-  completeBatch(batch: BatchRecord, findings: NormalizedFinding[]): void {
+  completeBatch(batch: BatchRecord, findings: NormalizedFinding[], eventFindingsCount?: number): void {
     // Findings are durable BEFORE the completion event: a crash between the two
     // leaves the batch un-completed, never half-completed.
     this.saveBatchFindings(batch.id, findings);
@@ -239,7 +239,7 @@ export class LocalJournal {
       type: "batch_completed",
       batchId: batch.id,
       status: batch.status,
-      findings: findings.length,
+      findings: eventFindingsCount ?? findings.length,
     });
   }
 
@@ -355,6 +355,36 @@ export function readJournal(runId: string, root?: string): LoadedJournal | null 
   if (existsSync(stagesDir)) {
     Object.assign(stages, readStagesFromDir(stagesDir));
   }
+
+  // Canonical findings: prefer an explicitly persisted canonical artifact over
+  // raw batch aggregation. This keeps status/export/reporting consistent with
+  // the correlated findings in summary.json without double-counting raw batches.
+  const canonicalPath = join(dir, "canonical-findings.json");
+  const summaryPath = join(dir, "summary.json");
+  let canonicalFindings: NormalizedFinding[] | null = null;
+  if (existsSync(canonicalPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(canonicalPath, "utf8"));
+      if (Array.isArray(parsed)) canonicalFindings = upgradeFindingList(parsed);
+    } catch {
+      // ignore unreadable canonical artifact
+    }
+  }
+  if (!canonicalFindings && existsSync(summaryPath)) {
+    try {
+      const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+      if (Array.isArray(summary?.findings)) canonicalFindings = upgradeFindingList(summary.findings);
+    } catch {
+      // ignore unreadable summary
+    }
+  }
+  if (canonicalFindings && canonicalFindings.length > 0) {
+    // Replace the aggregated raw findings with canonical findings.
+    // findingsByBatch is preserved for diagnostics/resume.
+    findings.length = 0;
+    findings.push(...canonicalFindings);
+  }
+
   return { meta, events, batches, findings, findingsByBatch, stages, path: dir };
 }
 
