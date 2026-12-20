@@ -833,6 +833,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           commitSha,
           profile,
           configHash: fingerprint.configHash,
+          journalRoot: options.journalRoot,
           persistStage: (stage) => journal.saveStage(stage),
           onProgress: (message) => options.onProgress?.({ batchId: "ai:review", status: "running", message }),
         });

@@ -16,16 +16,16 @@ export class RunLockError extends Error {
   }
 }
 
-function lockRoot(): string {
-  return process.env.CODREVIA_JOURNAL_DIR || join(homedir(), ".codrevia", "runs");
+function lockRoot(journalRoot?: string): string {
+  return journalRoot ?? process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs");
 }
 
-function lockPath(runId: string): string {
-  return join(lockRoot(), runId, ".run-lock");
+function lockPath(runId: string, journalRoot?: string): string {
+  return join(lockRoot(journalRoot), runId, ".run-lock");
 }
 
-function runDir(runId: string): string {
-  return join(lockRoot(), runId);
+function runDir(runId: string, journalRoot?: string): string {
+  return join(lockRoot(journalRoot), runId);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -38,9 +38,9 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function acquireRunLock(runId: string): RunLockMetadata {
-  const path = lockPath(runId);
-  const dir = runDir(runId);
+export function acquireRunLock(runId: string, journalRoot?: string): RunLockMetadata {
+  const path = lockPath(runId, journalRoot);
+  const dir = runDir(runId, journalRoot);
 
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
@@ -117,8 +117,8 @@ export function acquireRunLock(runId: string): RunLockMetadata {
   throw new RunLockError(`Corrupt or unreadable lock file for run ${runId}; manual recovery required`);
 }
 
-export function releaseRunLock(runId: string, metadata: RunLockMetadata): void {
-  const path = lockPath(runId);
+export function releaseRunLock(runId: string, metadata: RunLockMetadata, journalRoot?: string): void {
+  const path = lockPath(runId, journalRoot);
   if (!existsSync(path)) return;
 
   let existing: RunLockMetadata | null = null;
@@ -141,8 +141,8 @@ export function releaseRunLock(runId: string, metadata: RunLockMetadata): void {
   }
 }
 
-export function isRunLocked(runId: string): boolean {
-  const path = lockPath(runId);
+export function isRunLocked(runId: string, journalRoot?: string): boolean {
+  const path = lockPath(runId, journalRoot);
   if (!existsSync(path)) return false;
 
   try {

@@ -1003,7 +1003,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   let runLock: { pid: number; hostname: string; acquiredAt: string; runId: string } | null = null;
   if (options.runId) {
     try {
-      runLock = acquireRunLock(options.runId);
+      runLock = acquireRunLock(options.runId, options.journalRoot);
     } catch (err) {
       result.status = "failed";
       result.error = err instanceof Error ? err.message : String(err);
@@ -1999,6 +1999,6 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const nonUserDeferred = result.coverage.deferredFiles.some((entry) => entry.reason !== "user-deferred");
   if (result.status === "completed" && (result.coverage.pendingFiles.length > 0 || nonUserDeferred)) result.status = "partial";
   if (failed.length > 0 && !result.error) result.error = failed[0].error;
-  if (runLock && options.runId) releaseRunLock(options.runId, runLock);
+  if (runLock && options.runId) releaseRunLock(options.runId, runLock, options.journalRoot);
   return result;
 }
