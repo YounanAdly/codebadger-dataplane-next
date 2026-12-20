@@ -59,7 +59,9 @@ test("context batches respect the file and character budget", () => {
 test("AI analysis refuses to run without explicit consent", async () => {
   const dir = repo();
   try {
-    const result = await runAiAnalysis({ targetDir: dir, consent: false });
+    const result = await runAiAnalysis({ targetDir: dir,
+      runId: "test-analysis-3",
+      consent: false, countInputTokens: async () => 5 });
     assert.equal(result.status, "skipped");
     assert.match(result.error ?? "", /explicit authorization/);
     assert.deepEqual(result.transmitted, []);
@@ -96,16 +98,38 @@ test("analysis keeps real findings and records dropped ones", async () => {
     const transport = async (request: { stage: string }) => {
       calls.push(request.stage);
       if (request.stage === "architecture") {
-        return JSON.stringify({ summary: "nextjs app with prisma", trustBoundaries: ["http"], sensitiveOperations: ["db"] });
+        return {
+          text: JSON.stringify({ summary: "nextjs app with prisma", trustBoundaries: ["http"], sensitiveOperations: ["db"] }),
+          provider: "gemini",
+          model: "gemini-test",
+          usage: {
+            reported: true,
+            promptTokens: 10,
+            outputTokens: 5,
+            totalTokens: 15,
+          },
+          requestId: null,
+        };
       }
-      return JSON.stringify({
-        findings: [
-          { file: "src/db.js", line: 1, title: "TLS disabled", description: "certificate validation off", severity: "high", confidence: "high", cwe: ["CWE-295"], evidence: "rejectUnauthorized: false" },
-          { file: "src/invented.js", line: 4, title: "hallucination", description: "x", severity: "high" },
-        ],
-      });
+      return {
+        text: JSON.stringify({
+          findings: [
+            { file: "src/db.js", line: 1, title: "TLS disabled", description: "certificate validation off", severity: "high", confidence: "high", cwe: ["CWE-295"], evidence: "rejectUnauthorized: false" },
+            { file: "src/invented.js", line: 4, title: "hallucination", description: "x", severity: "high" },
+          ],
+        }),
+        provider: "gemini",
+        model: "gemini-test",
+        usage: {
+          reported: true,
+          promptTokens: 8,
+          outputTokens: 3,
+          totalTokens: 11,
+        },
+        requestId: null,
+      };
     };
-    const result = await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 2 });
+    const result = await runAiAnalysis({ targetDir: dir, runId: "test-analysis-5", consent: true, transport: transport as any, maxBatches: 2, maxOutputTokens: 100000, countInputTokens: async () => 5 });
     assert.equal(result.status, "completed");
     assert.ok(result.findings.length >= 1);
     assert.ok(result.findings.every((finding) => finding.file === "src/db.js"));
@@ -130,9 +154,11 @@ test("a resumed architecture stage reuses its saved context without a request", 
     const stages: any[] = [];
     const result = await runAiAnalysis({
       targetDir: dir,
+      runId: "test-run-" + Date.now(),
       consent: true,
       transport: transport as any,
       maxBatches: 1,
+      countInputTokens: async () => 5,
       resumeStageIds: ["ai:architecture"],
       resumedArchitecture: { summary: "saved view", trustBoundaries: ["http"], sensitiveOperations: ["db"] },
       persistStage: (stage: any) => stages.push(stage),
@@ -141,7 +167,7 @@ test("a resumed architecture stage reuses its saved context without a request", 
     assert.equal(result.architecture?.summary, "saved view");
     assert.ok(result.stages.some((stage) => stage.id === "ai:architecture" && stage.status === "completed"));
     // A missing saved context is reported as null, never invented.
-    const without = await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 0, resumeStageIds: ["ai:architecture"] });
+    const without = await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 0, countInputTokens: async () => 5, resumeStageIds: ["ai:architecture"] });
     assert.equal(without.architecture, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -155,7 +181,7 @@ test("the architecture stage saves its structured context on the stage record", 
     const transport = async (request: { stage: string }) => request.stage === "architecture"
       ? JSON.stringify({ summary: "nextjs app", trustBoundaries: ["http"], sensitiveOperations: ["db"] })
       : JSON.stringify({ findings: [] });
-    await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 1, persistStage: (stage: any) => stages.push(stage) });
+    await runAiAnalysis({ targetDir: dir, runId: "test-analysis-7-" + Date.now(), consent: true, transport: transport as any, maxBatches: 1, countInputTokens: async () => 5, persistStage: (stage: any) => stages.push(stage) });
     const completed = stages.filter((stage) => stage.id === "ai:architecture" && stage.status === "completed");
     assert.equal(completed.length, 1);
     assert.equal(completed[0].architecture.summary, "nextjs app");
@@ -173,7 +199,7 @@ test("a failed AI stage is isolated and does not retry", async () => {
       calls += 1;
       throw new Error("provider exploded");
     };
-    const result = await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 1 });
+    const result = await runAiAnalysis({ targetDir: dir, runId: "test-analysis-8", consent: true, transport: transport as any, maxBatches: 1, countInputTokens: async () => 5 });
     assert.equal(result.status, "failed");
     assert.match(result.error ?? "", /provider exploded/);
     assert.equal(calls, 2, "one architecture attempt and one module attempt, no retry");

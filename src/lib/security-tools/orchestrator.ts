@@ -303,6 +303,35 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     semanticGraph = buildSemanticProjectGraph(graphFiles);
     const dotnetDataflow = analyzeDotnetDataflow(graphFiles);
     const ecosystemDataflow = analyzeEcosystemDataflow(graphFiles);
+    // Normalize ecosystem dataflow endpoints into the semantic graph so that
+    // architecture/module stages receive the real endpoint metadata (21 endpoints)
+    // instead of the empty semantic-graph endpoint collection.
+    if (semanticGraph && ecosystemDataflow.endpoints) {
+      const existingKeys = new Set(semanticGraph.endpoints.map((e) => `${e.file}:${e.line}:${e.httpMethod}:${e.route}`));
+      for (const ep of ecosystemDataflow.endpoints) {
+        const key = `${ep.file}:${ep.line}:${ep.httpMethod}:${ep.route}`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        semanticGraph.endpoints.push({
+          id: `df:${ep.file}:${ep.line}`,
+          file: ep.file,
+          line: ep.line,
+          method: ep.method,
+          route: ep.route,
+          httpMethod: ep.httpMethod,
+          kind: ep.kind as any,
+          language: ep.language === "csharp" ? "csharp" : ep.language === "python" ? "python" : ep.language === "javascript" ? "javascript" : "typescript",
+          framework: ep.framework,
+          attributes: [],
+          inheritedAttributes: [],
+          effectiveAuthorization: ep.effectiveAuthorization,
+          authEvidence: [],
+          parameters: [],
+          project: null,
+        });
+      }
+      semanticGraph.stats.endpoints = semanticGraph.endpoints.length;
+    }
     dataflow = mergeDataflowResults(dotnetDataflow, ecosystemDataflow);
     dependencyGraph = buildNuGetDependencyGraph(graphFiles);
     dataflowFindings = dataflowFindingsToNormalized(targetDir, dataflow);
@@ -769,18 +798,27 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         const { runAiAnalysis } = await import("./ai-analysis.ts");
         const ai = await runAiAnalysis({
           targetDir,
+          runId: journal.runId,
           consent: true,
           localFindings: allFindings,
           model: undefined,
           resumeStageIds: resumedStageIds,
           resumedArchitecture,
           transport: options.aiTransport,
+          maxInputTokens: 12_000,
+          maxOutputTokens: 3_000,
+          countInputTokens: async (system: string, user: string) => {
+            const { geminiCountTokens } = await import("../reviewer-core/provider-transport.ts");
+            const model = process.env.GEMINI_MODEL?.trim() || (await import("../reviewer-core/gemini-model.ts")).DEFAULT_GEMINI_MODEL;
+            const result = await geminiCountTokens({ model, system, user });
+            return result.totalTokens;
+          },
           maxBatches: options.aiMaxBatches,
           maxCycles: options.aiMaxCycles,
           maxRequests: options.aiMaxRequests,
           maxDurationMs: options.aiMaxDurationMs,
           maxTokens: options.aiMaxTokens,
-          maxContextTokens: options.aiMaxContextTokens,
+          maxContextTokens: options.aiMaxContextTokens ?? 6_000,
           reservedOutputTokens: options.aiReservedOutputTokens,
           promptOverheadTokens: options.aiPromptOverheadTokens,
           chunkOverlapLines: options.aiChunkOverlapLines,

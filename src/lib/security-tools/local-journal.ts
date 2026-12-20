@@ -45,6 +45,31 @@ export interface JournalEvent {
   detail?: string | null;
 }
 
+export interface BudgetLedgerEntry {
+  requestId: string;
+  stageId: string;
+  countedInputTokens: number;
+  reservedOutputTokens: number;
+  actualOutputTokens: number | null;
+  status: "reserved" | "completed" | "failed" | "uncertain";
+  timestamp: string;
+  completedAt: string | null;
+}
+
+export interface BudgetLedger {
+  runId: string;
+  configuredLimits: { inputTokens: number; outputTokens: number };
+  cumulativeInputReserved: number;
+  cumulativeInputUsed: number;
+  cumulativeOutputReserved: number;
+  cumulativeOutputUsed: number;
+  inputBudgetExhausted: boolean;
+  outputBudgetExhausted: boolean;
+  entries: BudgetLedgerEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** Structured architecture context produced by the architecture stage. */
 export interface StageArchitecture {
   summary: string;
@@ -180,6 +205,64 @@ export class LocalJournal {
   /** Read all persisted stage records for this run. */
   readStages(): Record<string, StageRecord> {
     return readStagesFromDir(this.stagesDir);
+  }
+
+  /** Path to the budget ledger file. */
+  get budgetLedgerPath(): string {
+    return join(this.dir, "budget-ledger.json");
+  }
+
+  /** Load the budget ledger from disk. Returns null if not present or corrupt. */
+  readBudgetLedger(): BudgetLedger | null {
+    try {
+      if (!existsSync(this.budgetLedgerPath)) return null;
+      const parsed = JSON.parse(readFileSync(this.budgetLedgerPath, "utf8")) as BudgetLedger;
+      if (!parsed || typeof parsed.runId !== "string" || !parsed.configuredLimits) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Persist the budget ledger atomically. Throws if write fails. */
+  writeBudgetLedger(ledger: BudgetLedger): void {
+    ledger.updatedAt = new Date().toISOString();
+    atomicWrite(this.budgetLedgerPath, JSON.stringify(ledger, null, 2) + "\n");
+  }
+
+  /** Create a new budget ledger with the given limits. */
+  createBudgetLedger(runId: string, inputTokens: number, outputTokens: number): BudgetLedger {
+    const now = new Date().toISOString();
+    const ledger: BudgetLedger = {
+      runId,
+      configuredLimits: { inputTokens, outputTokens },
+      cumulativeInputReserved: 0,
+      cumulativeInputUsed: 0,
+      cumulativeOutputReserved: 0,
+      cumulativeOutputUsed: 0,
+      inputBudgetExhausted: false,
+      outputBudgetExhausted: false,
+      entries: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.writeBudgetLedger(ledger);
+    return ledger;
+  }
+
+  /** Restore or create a budget ledger. Fails closed if corrupt. */
+  restoreBudgetLedger(runId: string, inputTokens: number, outputTokens: number): BudgetLedger {
+    const existing = this.readBudgetLedger();
+    if (existing === null && existsSync(this.budgetLedgerPath)) {
+      throw new Error("budget ledger is corrupt; cannot resume safely");
+    }
+    if (existing) {
+      if (existing.configuredLimits.inputTokens !== inputTokens || existing.configuredLimits.outputTokens !== outputTokens) {
+        throw new Error(`budget mismatch: ledger has ${existing.configuredLimits.inputTokens}/${existing.configuredLimits.outputTokens}, requested ${inputTokens}/${outputTokens}`);
+      }
+      return existing;
+    }
+    return this.createBudgetLedger(runId, inputTokens, outputTokens);
   }
 
   static start(input: {

@@ -2000,10 +2000,12 @@ export function analyzeEcosystemDataflow(files: SourceFile[]): DataflowResult {
   if (project.files.size > 0) {
     limitList.push("Python/JS/TS dataflow is intentionally limited to the documented source/sink/guard models; unsupported dynamic patterns are not claimed as analyzed and remain available to AI/pattern rules.");
   }
+  const ecoEndpoints = project.functions.filter((fn) => fn.endpoint !== undefined).map((fn) => fn.endpoint!);
   return {
     schema: "codrevia.dataflow.v1",
     findings,
     assessments,
+    endpoints: ecoEndpoints,
     stats: {
       filesAnalyzed: project.files.size,
       methodsAnalyzed,
@@ -2022,6 +2024,7 @@ export function mergeDataflowResults(...results: DataflowResult[]): DataflowResu
   const findings: DataflowFinding[] = [];
   const assessments: DataflowAssessment[] = [];
   const limitations: string[] = [];
+  const endpoints: any[] = [];
   const stats: DataflowResult["stats"] = {
     filesAnalyzed: 0,
     methodsAnalyzed: 0,
@@ -2034,6 +2037,7 @@ export function mergeDataflowResults(...results: DataflowResult[]): DataflowResu
   for (const result of results) {
     findings.push(...result.findings);
     assessments.push(...result.assessments);
+    if (result.endpoints) endpoints.push(...result.endpoints);
     for (const limitation of result.limitations) limitations.push(limitation);
     stats.filesAnalyzed += result.stats.filesAnalyzed;
     stats.methodsAnalyzed += result.stats.methodsAnalyzed;
@@ -2063,6 +2067,7 @@ export function mergeDataflowResults(...results: DataflowResult[]): DataflowResu
     schema: "codrevia.dataflow.v1",
     findings: uniqueFindings,
     assessments: uniqueAssessments,
+    endpoints,
     stats,
     limitations: [...new Set(limitations)],
   };

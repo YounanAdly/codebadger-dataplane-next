@@ -61,6 +61,7 @@ export interface DataflowResult {
   schema: "codrevia.dataflow.v1";
   findings: DataflowFinding[];
   assessments: DataflowAssessment[];
+  endpoints?: any[];
   stats: {
     filesAnalyzed: number;
     methodsAnalyzed: number;

@@ -28,6 +28,8 @@ export interface TransportRequest {
   idleTimeoutMs: number;
   fetchImpl?: typeof fetch;
   streaming: boolean;
+  /** Optional override for the provider's max output tokens (bounded by caller budget). */
+  maxOutputTokens?: number;
 }
 
 export interface TransportResult {
@@ -41,10 +43,14 @@ export interface TransportResult {
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
 function geminiBody(request: TransportRequest): string {
+  const config = generationConfigFor(request.model, request.phase);
+  if (typeof request.maxOutputTokens === "number" && Number.isFinite(request.maxOutputTokens) && request.maxOutputTokens >= 1) {
+    config.maxOutputTokens = Math.min(Number(config.maxOutputTokens) || request.maxOutputTokens, Math.floor(request.maxOutputTokens));
+  }
   return JSON.stringify({
     systemInstruction: { parts: [{ text: request.system }] },
     contents: [{ role: "user", parts: [{ text: request.user }] }],
-    generationConfig: generationConfigFor(request.model, request.phase),
+    generationConfig: config,
   });
 }
 
@@ -343,4 +349,53 @@ export function assessTransportResult(result: TransportResult): AiFailureInfo | 
     return { errorClass: "empty_response", retryable: true, outcome: "unusable_output", httpStatus: result.httpStatus, finishReason: result.finishReason ?? undefined, detail: "provider returned an empty response" };
   }
   return null;
+}
+
+// ── Gemini token counting ─────────────────────────────────────────────────────
+
+export interface CountTokensRequest {
+  model: string;
+  system: string;
+  user: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface CountTokensResult {
+  totalTokens: number;
+  reported: boolean;
+}
+
+/**
+ * Count input tokens for a Gemini request using the provider's countTokens
+ * endpoint. Returns the exact token count from the provider. Fails closed
+ * (throws) if the count cannot be obtained.
+ */
+export async function geminiCountTokens(request: CountTokensRequest): Promise<CountTokensResult> {
+  const doFetch = request.fetchImpl ?? fetch;
+  const apiKey = process.env.GEMINI_API_KEY || "";
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not set; cannot count tokens");
+  }
+  const response = await doFetch(
+    `${GEMINI_BASE}/${encodeURIComponent(request.model)}:countTokens`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        generateContentRequest: {
+          systemInstruction: { parts: [{ text: request.system }] },
+          contents: [{ role: "user", parts: [{ text: request.user }] }],
+        },
+      }),
+    },
+  );
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`countTokens failed: HTTP ${response.status} ${body.slice(0, 200)}`);
+  }
+  const data = await response.json().catch(() => null);
+  if (!data || typeof data.totalTokens !== "number" || !Number.isFinite(data.totalTokens)) {
+    throw new Error("countTokens response missing totalTokens");
+  }
+  return { totalTokens: data.totalTokens, reported: true };
 }

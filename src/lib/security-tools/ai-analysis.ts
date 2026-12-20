@@ -18,8 +18,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { homedir } from "node:os";
 import { DEFAULT_GEMINI_MODEL } from "../reviewer-core/gemini-model.ts";
 import { sendProviderRequest } from "../reviewer-core/provider-transport.ts";
 import { buildFinding, toRelativePath } from "./normalize.ts";
@@ -48,6 +49,8 @@ export interface AiTransportRequest {
   stage: AiStage;
   /** Stable stage id (e.g. "ai:ai-module-3") for server-side execution. */
   stageId?: string;
+  /** Optional override for provider max output tokens (bounded by caller budget). */
+  maxOutputTokens?: number;
 }
 
 /** Provider-reported usage for one stage; never estimated. */
@@ -55,6 +58,7 @@ export interface AiStageUsage {
   reported: boolean;
   promptTokens: number | null;
   outputTokens: number | null;
+  thoughtsTokens: number | null;
   totalTokens: number | null;
 }
 
@@ -186,6 +190,14 @@ export interface AiAnalysisOptions {
   maxDurationMs?: number;
   /** Token budget in provider-reported tokens (default 2,000,000 when reported). */
   maxTokens?: number;
+  /** Run ID for budget ledger persistence. */
+  runId?: string;
+  /** Cumulative input token budget for the entire run (default 12,000). */
+  maxInputTokens?: number;
+  /** Cumulative output token budget for the entire run (default 3,000). */
+  maxOutputTokens?: number;
+  /** Function to count input tokens before generation. */
+  countInputTokens?: (system: string, user: string) => Promise<number>;
   /** Treat remaining eligible files as explicitly deferred by the user. */
   explicitDeferRemaining?: boolean;
   maxFilesPerBatch?: number;
@@ -288,6 +300,12 @@ export interface AiAnalysisResult {
     tokensUsed: number;
     tokensReported: boolean;
     exhaustedBy: string | null;
+    maxInputTokens: number;
+    maxOutputTokens: number;
+    inputTokensUsed: number;
+    outputTokensUsed: number;
+    inputBudgetExhausted: boolean;
+    outputBudgetExhausted: boolean;
   };
   dotnetContext: DotnetSecurityContext | null;
 }
@@ -863,6 +881,28 @@ function explicitDeferRemainingLabel(options: AiAnalysisOptions): boolean {
 
 export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnalysisResult> {
   const model = options.model ?? process.env.GEMINI_MODEL?.trim() ?? DEFAULT_GEMINI_MODEL;
+  // CRITICAL: Missing Run ID must fail closed before any countTokens or generation call.
+  if (!options.runId || options.runId.trim() === "") {
+    const failedResult: AiAnalysisResult = {
+      status: "failed",
+      model,
+      architecture: null,
+      findings: [],
+      assessments: [],
+      stages: [],
+      transmitted: [],
+      droppedFindings: [],
+      hypotheses: [],
+      contextRetrievals: [],
+      investigations: [],
+      error: "run ID is missing; AI generation blocked (fail-closed)",
+      coverage: { eligibleFiles: 0, excludedFiles: 0, plannedBatches: 0, selectedFiles: 0, analyzedFiles: [], failedFiles: [], pendingFiles: [], deferredFiles: [], coveragePercent: 0, limits: { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 64, maxTotalFiles: 10_000, maxContextTokens: 6_000, inputTokens: 4_096, reservedOutputTokens: 8_192, promptOverheadTokens: 4_096 }, indexTruncated: false, dispositions: [], excludedFileReasons: [], totals: { eligible: 0, analyzed: 0, includedInCompletedBatch: 0, pending: 0, deferred: 0, failed: 0, excluded: 0, unsupported: 0, unaccounted: 0 }, unaccountedFiles: 0, truncatedFiles: [], contextBudget: { maxContextTokens: 6_000, inputTokens: 4_096, reservedOutputTokens: 8_192, promptOverheadTokens: 4_096, maxCharsPerBatch: 60_000, charsPerToken: 4 }, deferredPlanFiles: [] },
+      context: { budget: { maxContextTokens: 6_000, inputTokens: 4_096, reservedOutputTokens: 8_192, promptOverheadTokens: 4_096, maxCharsPerBatch: 60_000, charsPerToken: 4 }, batches: [], excluded: [], deferred: [], truncatedFiles: [], unresolvedRelationships: [] },
+      budget: { maxBatchesPerCycle: 0, maxCycles: 0, cyclesRun: 0, maxRequests: 0, requestsUsed: 0, maxDurationMs: 0, elapsedMs: 0, maxTokens: 0, tokensUsed: 0, tokensReported: false, exhaustedBy: null, maxInputTokens: 0, maxOutputTokens: 0, inputTokensUsed: 0, outputTokensUsed: 0, inputBudgetExhausted: false, outputBudgetExhausted: false },
+      dotnetContext: null,
+    };
+    return failedResult;
+  }
   const result: AiAnalysisResult = {
     status: "skipped",
     model,
@@ -939,12 +979,44 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       tokensUsed: 0,
       tokensReported: false,
       exhaustedBy: null,
+      maxInputTokens: 0,
+      maxOutputTokens: 0,
+      inputTokensUsed: 0,
+      outputTokensUsed: 0,
+      inputBudgetExhausted: false,
+      outputBudgetExhausted: false,
     },
     dotnetContext: null,
   };
   if (!options.consent) {
     result.error = "AI analysis requires explicit authorization for source-code transmission";
     return result;
+  }
+  // Restore budget from durable ledger if resuming
+  const maxInputTokensVal = Math.max(1, Math.floor(options.maxInputTokens ?? 12_000));
+  const maxOutputTokensVal = Math.max(1, Math.floor(options.maxOutputTokens ?? 3_000));
+  let inputTokensUsedVal = 0;
+  let outputTokensUsedVal = 0;
+  let inputBudgetExhaustedVal = false;
+  let outputBudgetExhaustedVal = false;
+  if (options.runId) {
+    const ledgerPath = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+    if (existsSync(ledgerPath)) {
+      try {
+        const existing = JSON.parse(readFileSync(ledgerPath, "utf8"));
+        if (existing.configuredLimits.inputTokens !== maxInputTokensVal || existing.configuredLimits.outputTokens !== maxOutputTokensVal) {
+          throw new Error("budget limit mismatch on resume");
+        }
+        inputTokensUsedVal = existing.cumulativeInputUsed ?? 0;
+        outputTokensUsedVal = existing.cumulativeOutputUsed ?? 0;
+        inputBudgetExhaustedVal = existing.inputBudgetExhausted ?? false;
+        outputBudgetExhaustedVal = existing.outputBudgetExhausted ?? false;
+      } catch (err) {
+        result.status = "failed";
+        result.error = err instanceof Error ? err.message : String(err);
+        return result;
+      }
+    }
   }
   const transport = options.transport ?? createGeminiTransport();
   const maxBatchesPerCycle = Math.max(1, Math.floor(options.maxBatches ?? 64));
@@ -973,9 +1045,113 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   } | null = null;
   const runTransport = async (request: AiTransportRequest): Promise<string> => {
     requestCount += 1;
-    const answer = await transport(request);
+    // Budget gate: check remaining input budget
+    const remainingInput = maxInputTokensVal - inputTokensUsedVal;
+    if (remainingInput <= 0) {
+      inputBudgetExhaustedVal = true;
+      throw new Error("input-token-budget exhausted: no input tokens remain");
+    }
+    if (!options.countInputTokens) {
+      throw new Error("input token counting is unavailable; generation blocked (fail-closed)");
+    }
+    let countedInput: number;
+    try {
+      countedInput = await options.countInputTokens(request.system, request.user);
+    } catch (err) {
+      throw new Error("input token counting failed; generation blocked (fail-closed): " + (err instanceof Error ? err.message : String(err)));
+    }
+    if (!Number.isFinite(countedInput) || countedInput < 0) {
+      throw new Error("input token count is invalid; generation blocked (fail-closed)");
+    }
+    if (countedInput > remainingInput) {
+      inputBudgetExhaustedVal = true;
+      throw new Error("input token budget exceeded: request needs " + countedInput + " tokens, " + remainingInput + " remaining");
+    }
+    const remainingOutput = maxOutputTokensVal - outputTokensUsedVal;
+    if (remainingOutput <= 0) {
+      outputBudgetExhaustedVal = true;
+      throw new Error("output-token-budget exhausted: no output tokens remain");
+    }
+    // Reserve input
+    inputTokensUsedVal += countedInput;
+    const boundedMaxOutput = Math.min(remainingOutput, request.maxOutputTokens ?? remainingOutput);
+    const boundedRequest: AiTransportRequest = {
+      ...request,
+      maxOutputTokens: boundedMaxOutput,
+    };
+    // Ledger persistence (reservation before dispatch)
+    if (options.runId) {
+      const ledgerPath = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+      let ledger: any = null;
+      try {
+        if (existsSync(ledgerPath)) {
+          const existing = JSON.parse(readFileSync(ledgerPath, "utf8"));
+          if (existing.configuredLimits.inputTokens !== maxInputTokensVal || existing.configuredLimits.outputTokens !== maxOutputTokensVal) {
+            throw new Error("budget limit mismatch on resume");
+          }
+          ledger = existing;
+        } else {
+          ledger = {
+            runId: options.runId,
+            configuredLimits: { inputTokens: maxInputTokensVal, outputTokens: maxOutputTokensVal },
+            cumulativeInputReserved: 0,
+            cumulativeInputUsed: 0,
+            cumulativeOutputReserved: 0,
+            cumulativeOutputUsed: 0,
+            inputBudgetExhausted: false,
+            outputBudgetExhausted: false,
+            entries: [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      } catch {
+        ledger = null;
+      }
+      if (!ledger) {
+        throw new Error("budget ledger unavailable; generation blocked (fail-closed)");
+      }
+      ledger.cumulativeInputReserved += countedInput;
+      ledger.cumulativeInputUsed += countedInput;
+      ledger.cumulativeOutputReserved += boundedMaxOutput;
+      ledger.entries.push({
+        requestId: "unknown",
+        stageId: request.stageId ?? "unknown",
+        countedInputTokens: countedInput,
+        reservedOutputTokens: boundedMaxOutput,
+        actualOutputTokens: null,
+        status: "reserved",
+        timestamp: new Date().toISOString(),
+        completedAt: null,
+      });
+      mkdirSync(join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId), { recursive: true });
+      const tmpPath = ledgerPath + "." + process.pid + ".tmp";
+      writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
+      renameSync(tmpPath, ledgerPath);
+    }
+    const answer = await transport(boundedRequest);
     if (typeof answer === "string") {
       lastExecution = null;
+      outputTokensUsedVal += boundedMaxOutput;
+      if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
+      // Settle ledger for string responses (conservative: full reservation)
+      if (options.runId) {
+        const ledgerPath2 = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+        if (existsSync(ledgerPath2)) {
+          const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
+          const lastEntry = ledger.entries[ledger.entries.length - 1];
+          if (lastEntry) {
+            lastEntry.actualOutputTokens = boundedMaxOutput;
+            lastEntry.status = "completed";
+            lastEntry.completedAt = new Date().toISOString();
+          }
+          ledger.cumulativeOutputUsed += boundedMaxOutput;
+          mkdirSync(join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId), { recursive: true });
+          const tmpPath = ledgerPath2 + "." + process.pid + ".tmp";
+          writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
+          renameSync(tmpPath, ledgerPath2);
+        }
+      }
       return answer;
     }
     lastExecution = {
@@ -988,6 +1164,35 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     if (usage?.reported && typeof usage.totalTokens === "number") {
       tokensReported = true;
       tokensUsed += Math.max(0, usage.totalTokens);
+    }
+    if (usage?.reported && typeof usage.outputTokens === "number") {
+      outputTokensUsedVal += Math.max(0, usage.outputTokens) + Math.max(0, usage.thoughtsTokens ?? 0);
+    } else {
+      outputTokensUsedVal += boundedMaxOutput;
+    }
+    if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
+    // Settle ledger
+    if (options.runId) {
+      const ledgerPath2 = join(process.env.CODREVIA_JOURNAL_DIR ?? join(homedir(), ".codrevia", "runs"), options.runId, "budget-ledger.json");
+      if (existsSync(ledgerPath2)) {
+        const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
+        const lastEntry = ledger.entries[ledger.entries.length - 1];
+        if (lastEntry) {
+          lastEntry.actualOutputTokens = (usage?.reported && typeof usage.outputTokens === "number")
+            ? Math.max(0, usage.outputTokens) + Math.max(0, usage.thoughtsTokens ?? 0)
+            : null;
+          lastEntry.status = "completed";
+          lastEntry.completedAt = new Date().toISOString();
+        }
+        if (usage?.reported && typeof usage.outputTokens === "number") {
+          ledger.cumulativeOutputUsed += Math.max(0, usage.outputTokens) + Math.max(0, usage.thoughtsTokens ?? 0);
+        } else {
+          ledger.cumulativeOutputUsed += boundedMaxOutput;
+        }
+        const tmpPath = ledgerPath2 + "." + process.pid + ".tmp";
+        writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
+        renameSync(tmpPath, ledgerPath2);
+      }
     }
     return answer.text;
   };
@@ -1762,6 +1967,12 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     tokensUsed,
     tokensReported,
     exhaustedBy: budgetStopReason ?? (cycleLimitReached ? "cycle-budget" : null),
+    maxInputTokens: maxInputTokensVal,
+    maxOutputTokens: maxOutputTokensVal,
+    inputTokensUsed: inputTokensUsedVal,
+    outputTokensUsed: outputTokensUsedVal,
+    inputBudgetExhausted: inputBudgetExhaustedVal,
+    outputBudgetExhausted: outputBudgetExhaustedVal,
   };
 
   const failed = result.stages.filter((stage) => stage.status === "failed" || stage.status === "unknown");
