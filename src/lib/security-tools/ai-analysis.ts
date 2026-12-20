@@ -27,9 +27,11 @@ import type { NormalizedFinding } from "./types.ts";
 import type { StageRecord } from "./local-journal.ts";
 import {
   buildRepositoryContextIndex,
+  estimateContextTokens,
   planContextBatches,
   planContextCoverage,
   type ContextBatch,
+  type ContextFileEntry,
   type ContextPlanCoverage,
   type RepositoryContextIndex,
 } from "./ai-context.ts";
@@ -72,7 +74,7 @@ export type AiTransportResult = string | {
 export type AiTransport = (request: AiTransportRequest) => Promise<AiTransportResult>;
 
 /** Version of the stage instructions; recorded so a resume can be audited. */
-export const AI_PROMPT_VERSION = "codrevia-ai-stage-v3";
+export const AI_PROMPT_VERSION = "codrevia-ai-stage-v4";
 
 export interface AiStageResult {
   id: string;
@@ -133,6 +135,40 @@ export interface AiAssessment {
   contradictingEvidence?: string[];
 }
 
+export interface AiFindingContext {
+  /** Files whose content/ranges entered this request's prompt. */
+  suppliedFiles: Set<string>;
+  /** Exact line ranges supplied for each file. */
+  selectedRanges: Map<string, Array<{ start: number; end: number }>>;
+}
+
+export interface AiFileDisposition {
+  file: string;
+  status: "analyzed" | "included-in-completed-batch" | "pending" | "deferred" | "failed" | "excluded" | "unsupported";
+  reason: string;
+  bucket: "eligible" | "excluded" | "unsupported";
+  batchId: string | null;
+  includedInCompletedBatch: boolean;
+}
+
+export interface AiContextBatchRecord {
+  batchId: string;
+  contentKey: string;
+  files: string[];
+  ranges: Record<string, Array<{ start: number; end: number }>>;
+  reasons: Record<string, string>;
+  estimatedTokens: number;
+  budgetTokens: number;
+  truncated: boolean;
+  status: "completed" | "failed" | "pending" | "running" | "unknown";
+  attempts: number;
+  provider: string | null;
+  model: string | null;
+  usage: AiStageUsage | null;
+  error: string | null;
+  contextHash: string | null;
+}
+
 export interface AiAnalysisOptions {
   targetDir: string;
   /** Must be true; the caller proves the operator authorized transmission. */
@@ -155,6 +191,11 @@ export interface AiAnalysisOptions {
   maxFilesPerBatch?: number;
   maxCharsPerBatch?: number;
   maxTotalFiles?: number;
+  /** Model context window budget used for deterministic token budgeting. */
+  maxContextTokens?: number;
+  reservedOutputTokens?: number;
+  promptOverheadTokens?: number;
+  chunkOverlapLines?: number;
   onProgress?: (message: string) => void;
   /** Stage ids already completed and safe to reuse (resume). */
   resumeStageIds?: Iterable<string>;
@@ -190,6 +231,24 @@ export interface AiCoverage {
   coveragePercent: number;
   limits: ContextPlanCoverage["limits"];
   indexTruncated: boolean;
+  /** Explicit disposition for every discovered path (eligible, excluded and unsupported). */
+  dispositions: AiFileDisposition[];
+  excludedFileReasons: Array<{ file: string; reason: string; bucket: "excluded" | "unsupported" }>;
+  totals: {
+    eligible: number;
+    analyzed: number;
+    includedInCompletedBatch: number;
+    pending: number;
+    deferred: number;
+    failed: number;
+    excluded: number;
+    unsupported: number;
+    unaccounted: number;
+  };
+  unaccountedFiles: number;
+  truncatedFiles: string[];
+  contextBudget: ContextPlanCoverage["budget"];
+  deferredPlanFiles: Array<{ file: string; reason: string }>;
 }
 
 export interface AiAnalysisResult {
@@ -206,6 +265,15 @@ export interface AiAnalysisResult {
   investigations: AiInvestigation[];
   error: string | null;
   coverage: AiCoverage;
+  /** Complete per-batch context accounting (files, ranges, reasons, tokens, outcome). */
+  context: {
+    budget: ContextPlanCoverage["budget"];
+    batches: AiContextBatchRecord[];
+    excluded: Array<{ file: string; reason: string; bucket: "excluded" | "unsupported" }>;
+    deferred: Array<{ file: string; reason: string }>;
+    truncatedFiles: string[];
+    unresolvedRelationships: Array<{ file: string; target: string; relation: string; reason: string }>;
+  };
   budget: {
     maxBatchesPerCycle: number;
     maxCycles: number;
@@ -223,14 +291,16 @@ export interface AiAnalysisResult {
 }
 
 const SYSTEM_PROMPT = `You are Codrevia's application security investigator.
-You receive source code that the operator explicitly authorized for analysis, plus optional source-derived relationship/guard metadata.
-Report only vulnerabilities supported by the shown evidence. Never invent files, line numbers, source code or guards.
-Every finding MUST cite a file path exactly as given and a line that exists.
+You receive source code that the operator explicitly authorized for analysis, plus source-derived relationship/guard metadata and the context manifest for this request.
+Report only vulnerabilities supported by evidence contained in the supplied context. Never invent files, line numbers, source code, guards or method calls.
+Every finding MUST cite a file path exactly as given and a line that exists. Every evidence string MUST appear on its cited line.
 A method or attribute name alone is not proof of authorization or sanitization; require concrete evidence on the execution path.
+If the supplied context contains only disconnected files or incomplete snippets, say so in missingContext and uncertainties. Do NOT claim a complete source-to-sink path.
+Clearly mark each trace step: confirmed=true only when the step file/line/evidence appears in the supplied context.
 Never output secrets you see.
 Use honest verification statuses: confirmed, strong-evidence, potential, needs-manual-verification, not-exploitable, unresolved.
 Return ONE JSON object and nothing else, with this shape:
-{"findings":[{"file":"path/as/given","line":123,"title":"short title","description":"why it is exploitable, with the source-to-sink path","severity":"critical|high|medium|low","confidence":"high|medium|low","cwe":["CWE-89"],"remediation":"concrete fix","evidence":"the exact source line","status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","sourceToSink":["endpoint -> controller -> service -> sink"],"guards":["guard with file/line evidence or none"],"supportingEvidence":["..."],"contradictingEvidence":["..."],"exploitabilityConditions":["..."]}],
+{"findings":[{"file":"path/as/given","line":123,"title":"short title","description":"why it is exploitable","severity":"critical|high|medium|low","confidence":"high|medium|low","cwe":["CWE-89"],"remediation":"concrete fix","evidence":"the exact source line","status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","sourceEvidence":[{"file":"path","line":10,"evidence":"source line"}],"sinkEvidence":[{"file":"path","line":20,"evidence":"sink line"}],"crossFileTrace":[{"step":1,"file":"path","line":10,"evidence":"exact line","relationship":"endpoint-to-service|calls|binds-dto|returns-dto|uses-type|dataflow","method":"method name","confirmed":true}],"affectedFiles":[{"file":"path","line":10}],"transformations":["expression transformation"],"guards":["guard with file/line evidence or none"],"sanitizers":["sanitizer with file/line evidence or none"],"supportingEvidence":["..."],"contradictingEvidence":["..."],"exploitabilityConditions":["..."],"uncertainties":["..."],"missingContext":["..."]}],
 "hypotheses":[{"category":"SQL Injection","endpoint":"...","source":"...","sink":"...","files":["src/..."],"requiredContext":["..."],"supportingEvidence":["..."],"missingEvidence":["..."]}],
 "assessments":[{"file":"...","line":1,"status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","reason":"...","supportingEvidence":["..."],"contradictingEvidence":["..."]}],
 "investigations":[{"target":"...","file":"...","line":1,"status":"...","supportingEvidence":["..."],"contradictingEvidence":["..."],"explanation":"..."}],
@@ -285,16 +355,84 @@ function toStringList(value: unknown, limit = 8): string[] {
   return Array.isArray(value) ? value.map((item) => String(item).slice(0, 400)).filter(Boolean).slice(0, limit) : [];
 }
 
+const KNOWN_CWE = new Set([
+  "CWE-20", "CWE-22", "CWE-23", "CWE-36", "CWE-77", "CWE-78", "CWE-79", "CWE-80", "CWE-83",
+  "CWE-89", "CWE-90", "CWE-94", "CWE-95", "CWE-96", "CWE-97", "CWE-98", "CWE-100", "CWE-113",
+  "CWE-114", "CWE-115", "CWE-116", "CWE-117", "CWE-134", "CWE-190", "CWE-191", "CWE-193", "CWE-194",
+  "CWE-195", "CWE-200", "CWE-201", "CWE-203", "CWE-204", "CWE-209", "CWE-210", "CWE-213", "CWE-214",
+  "CWE-215", "CWE-219", "CWE-220", "CWE-235", "CWE-248", "CWE-252", "CWE-256", "CWE-257", "CWE-259",
+  "CWE-269", "CWE-270", "CWE-271", "CWE-272", "CWE-273", "CWE-274", "CWE-275", "CWE-276", "CWE-277",
+  "CWE-278", "CWE-279", "CWE-280", "CWE-281", "CWE-282", "CWE-283", "CWE-284", "CWE-285", "CWE-286",
+  "CWE-287", "CWE-288", "CWE-289", "CWE-290", "CWE-291", "CWE-292", "CWE-293", "CWE-294", "CWE-295",
+  "CWE-296", "CWE-297", "CWE-306", "CWE-307", "CWE-311", "CWE-312", "CWE-319", "CWE-326", "CWE-327",
+  "CWE-328", "CWE-330", "CWE-338", "CWE-347", "CWE-352", "CWE-384", "CWE-400", "CWE-434", "CWE-444",
+  "CWE-451", "CWE-470", "CWE-476", "CWE-494", "CWE-502", "CWE-522", "CWE-532", "CWE-601", "CWE-602",
+  "CWE-611", "CWE-639", "CWE-643", "CWE-693", "CWE-706", "CWE-732", "CWE-770", "CWE-776", "CWE-787",
+  "CWE-798", "CWE-840", "CWE-862", "CWE-863", "CWE-917", "CWE-918", "CWE-1321", "CWE-1333",
+]);
+
+const CWE_HINTS: Array<{ pattern: RegExp; cwes: string[] }> = [
+  { pattern: /\bsql\b|sql injection|sqli|query concatenat/i, cwes: ["CWE-89"] },
+  { pattern: /command injection|os command|shell command/i, cwes: ["CWE-77", "CWE-78", "CWE-88"] },
+  { pattern: /code injection|dynamic code|eval\(/i, cwes: ["CWE-94", "CWE-95", "CWE-96"] },
+  { pattern: /ssrf|server.side request/i, cwes: ["CWE-918"] },
+  { pattern: /path traversal|directory traversal|local file inclusion|\blfi\b/i, cwes: ["CWE-22", "CWE-23", "CWE-36"] },
+  { pattern: /cross.site scripting|\bxss\b/i, cwes: ["CWE-79", "CWE-80", "CWE-83"] },
+  { pattern: /deserializ/i, cwes: ["CWE-502"] },
+  { pattern: /open redirect/i, cwes: ["CWE-601"] },
+  { pattern: /idor|insecure direct object|tenant isolation|object level authorization/i, cwes: ["CWE-639", "CWE-862", "CWE-285"] },
+  { pattern: /broken (?:function|access)|missing authoriz|authorization bypass|privilege escalation/i, cwes: ["CWE-862", "CWE-285", "CWE-863", "CWE-639"] },
+  { pattern: /csrf|cross.site request forgery/i, cwes: ["CWE-352"] },
+  { pattern: /tls|certificate|ssl verification/i, cwes: ["CWE-295", "CWE-297", "CWE-326", "CWE-327", "CWE-328"] },
+  { pattern: /weak (?:crypto|cryptograph|hash|random)|hardcoded (?:key|secret|password)/i, cwes: ["CWE-259", "CWE-327", "CWE-328", "CWE-330", "CWE-798"] },
+  { pattern: /hardcoded|secret|credential/i, cwes: ["CWE-259", "CWE-798", "CWE-522", "CWE-532"] },
+  { pattern: /xxe|xml external entity/i, cwes: ["CWE-611"] },
+];
+
+function validateCweList(rawCwe: unknown, text: string): { cwe: string[]; reason: string | null } {
+  if (rawCwe !== undefined && rawCwe !== null && !Array.isArray(rawCwe)) {
+    return { cwe: [], reason: "malformed cwe list" };
+  }
+  const cwe: string[] = Array.isArray(rawCwe) ? rawCwe.map(String) : [];
+  for (const value of cwe) {
+    if (!/^CWE-\d+$/.test(value)) return { cwe: [], reason: `malformed CWE assignment: ${value}` };
+    if (!KNOWN_CWE.has(value)) return { cwe: [], reason: `unsupported CWE assignment: ${value}` };
+  }
+  if (cwe.length > 0) {
+    const matchedHints = CWE_HINTS.filter((hint) => hint.pattern.test(text));
+    if (matchedHints.length > 0) {
+      const allowed = new Set(matchedHints.flatMap((hint) => hint.cwes));
+      if (!cwe.some((value) => allowed.has(value))) {
+        return { cwe: [], reason: `unsupported CWE assignment ${cwe.join(",")} for the reported weakness` };
+      }
+    }
+  }
+  return { cwe, reason: null };
+}
+
+function rangeContains(ranges: Array<{ start: number; end: number }> | undefined, line: number): boolean {
+  return (ranges ?? []).some((range) => line >= range.start && line <= range.end);
+}
+
+function evidenceMatchesLine(actual: string, evidence: string): boolean {
+  const needle = evidence.trim().toLowerCase().slice(0, 120);
+  if (!needle) return false;
+  return actual.toLowerCase().includes(needle);
+}
+
 /**
- * Validate one AI finding against the real checkout.
- * A finding survives only when the file is inside the scan root and the cited
- * line exists. An evidence string that does not appear on that line downgrades
- * the result to `potential` instead of being trusted.
+ * Validate one AI finding against the real checkout and the supplied context.
+ * A finding survives only when the file is inside the scan root, the cited line
+ * exists, evidence matches the cited line, CWE assignments are supported, and
+ * every cited trace/affected/guard reference is a real file and line. Cross-file
+ * steps that were not supplied in the context are marked unverified instead of
+ * being accepted as a confirmed source-to-sink path.
  */
 export function validateAiFinding(
   raw: any,
   targetDir: string,
   model: string,
+  context?: AiFindingContext,
 ): { finding: NormalizedFinding | null; reason: string | null } {
   const file = typeof raw?.file === "string" ? raw.file : "";
   const line = Number(raw?.line);
@@ -304,6 +442,115 @@ export function validateAiFinding(
   if (!Number.isFinite(line) || line < 1) return { finding: null, reason: "missing line number" };
   const actual = lineAt(targetDir, relPath, line);
   if (actual === null) return { finding: null, reason: "line does not exist" };
+  if (context) {
+    const inSuppliedFile = context.suppliedFiles.has(relPath);
+    const inSuppliedRange = rangeContains(context.selectedRanges.get(relPath), line);
+    if (!inSuppliedFile || !inSuppliedRange) {
+      return { finding: null, reason: "file/line was not part of the supplied investigation context" };
+    }
+  }
+
+  const traceText = Array.isArray(raw?.crossFileTrace) ? JSON.stringify(raw.crossFileTrace) : "";
+  const cweCheck = validateCweList(raw?.cwe, `${String(raw?.title ?? "")} ${String(raw?.description ?? "")} ${traceText}`.toLowerCase());
+  if (cweCheck.reason) return { finding: null, reason: cweCheck.reason };
+
+  const anchors: Array<{ file: string; line: number; actual: string; evidence: string; supplied: boolean }> = [];
+  const addAnchor = (anchorFile: unknown, anchorLine: unknown, evidence: unknown): { ok: boolean; reason?: string } => {
+    const rel = toRelativePath(targetDir, String(anchorFile ?? ""));
+    if (!rel) return { ok: false, reason: "fabricated evidence file reference" };
+    const n = Number(anchorLine);
+    if (!Number.isFinite(n) || n < 1) return { ok: false, reason: "invalid evidence line number" };
+    const text = lineAt(targetDir, rel, n);
+    if (text === null) return { ok: false, reason: `fabricated evidence reference ${rel}:${n}` };
+    const supplied = !context || (context.suppliedFiles.has(rel) && rangeContains(context.selectedRanges.get(rel), n));
+    anchors.push({ file: rel, line: n, actual: text, evidence: String(evidence ?? ""), supplied });
+    return { ok: true };
+  };
+  const cited = typeof raw?.evidence === "string" ? raw.evidence.trim() : "";
+  if (cited) anchors.push({ file: relPath, line, actual, evidence: cited, supplied: true });
+  for (const key of ["sourceEvidence", "sinkEvidence"] as const) {
+    const entries = Array.isArray(raw?.[key]) ? raw[key] : [];
+    for (const entry of entries.slice(0, 8)) {
+      if (!entry || typeof entry !== "object") return { finding: null, reason: `malformed ${key} entry` };
+      const checked = addAnchor(entry.file, entry.line, entry.evidence);
+      if (!checked.ok) return { finding: null, reason: checked.reason ?? `invalid ${key} reference` };
+    }
+  }
+
+  interface TraceStep {
+    file: string;
+    line: number;
+    method: string;
+    evidence: string;
+    relationship: string | null;
+    supplied: boolean;
+    confirmed: boolean;
+  }
+  const traceSteps: TraceStep[] = [];
+  const rawTrace = Array.isArray(raw?.crossFileTrace) ? raw.crossFileTrace : [];
+  for (const step of rawTrace.slice(0, 16)) {
+    if (!step || typeof step !== "object") return { finding: null, reason: "malformed crossFileTrace step" };
+    const stepFile = toRelativePath(targetDir, String(step.file ?? ""));
+    if (!stepFile) return { finding: null, reason: "fabricated cross-file trace reference" };
+    const stepLine = Number(step.line);
+    if (!Number.isFinite(stepLine) || stepLine < 1) return { finding: null, reason: "invalid cross-file trace line number" };
+    const stepText = lineAt(targetDir, stepFile, stepLine);
+    if (stepText === null) return { finding: null, reason: `fabricated cross-file trace reference ${stepFile}:${stepLine}` };
+    const evidence = typeof step.evidence === "string" ? step.evidence.trim() : "";
+    const supplied = !context || (context.suppliedFiles.has(stepFile) && rangeContains(context.selectedRanges.get(stepFile), stepLine));
+    const confirmed = supplied && evidence.length > 0 && evidenceMatchesLine(stepText, evidence);
+    traceSteps.push({
+      file: stepFile,
+      line: stepLine,
+      method: String(step.method ?? step.function ?? raw?.title ?? "ai").slice(0, 160),
+      evidence: evidence || stepText.trim().slice(0, 200),
+      relationship: typeof step.relationship === "string" ? step.relationship.slice(0, 80) : null,
+      supplied,
+      confirmed,
+    });
+    if (evidence) anchors.push({ file: stepFile, line: stepLine, actual: stepText, evidence, supplied });
+  }
+  const legacySteps = traceSteps.length === 0 ? toStringList(raw?.sourceToSink, 8) : [];
+  const evidenceMatched = anchors.some((anchor) => anchor.supplied && evidenceMatchesLine(anchor.actual, anchor.evidence));
+  if (!evidenceMatched) {
+    return { finding: null, reason: "evidence does not match any supplied source line" };
+  }
+
+  const affectedFiles: Array<{ file: string; line?: number }> = [];
+  const rawAffected = Array.isArray(raw?.affectedFiles) ? raw.affectedFiles : [];
+  for (const item of rawAffected.slice(0, 16)) {
+    if (!item || typeof item !== "object") return { finding: null, reason: "malformed affectedFiles entry" };
+    const rel = toRelativePath(targetDir, String(item.file ?? ""));
+    if (!rel) return { finding: null, reason: "fabricated affected file reference" };
+    const n = item.line === undefined ? undefined : Number(item.line);
+    if (n !== undefined && (!Number.isFinite(n) || n < 1 || lineAt(targetDir, rel, n) === null)) {
+      return { finding: null, reason: `fabricated affected file reference ${rel}:${String(item.line)}` };
+    }
+    affectedFiles.push({ file: rel, ...(n !== undefined ? { line: n } : {}) });
+  }
+
+  const guardSteps: Array<{ kind: string; file: string; line: number; method: string; evidence: string }> = [];
+  const parseControlSteps = (key: "guards" | "sanitizers", kind: string) => {
+    const list = Array.isArray(raw?.[key]) ? raw[key] : [];
+    for (const entry of list.slice(0, 8)) {
+      if (typeof entry === "string") {
+        if (entry.trim()) guardSteps.push({ kind, file: relPath, line, method: String(raw?.title ?? "ai"), evidence: entry.trim().slice(0, 240) });
+        continue;
+      }
+      if (!entry || typeof entry !== "object") return { ok: false, reason: `malformed ${key} entry` };
+      const rel = toRelativePath(targetDir, String(entry.file ?? ""));
+      const n = Number(entry.line);
+      if (!rel || !Number.isFinite(n) || n < 1 || lineAt(targetDir, rel, n) === null) {
+        return { ok: false, reason: `fabricated ${key} reference` };
+      }
+      guardSteps.push({ kind, file: rel, line: n, method: String(raw?.title ?? "ai"), evidence: String(entry.evidence ?? entry.description ?? entry.kind ?? key).slice(0, 240) });
+    }
+    return { ok: true };
+  };
+  for (const [key, kind] of [["guards", "guard"], ["sanitizers", "sanitizer"]] as const) {
+    const checked = parseControlSteps(key, kind);
+    if (!checked.ok) return { finding: null, reason: checked.reason ?? "invalid control reference" };
+  }
 
   const severity = ["critical", "high", "medium", "low", "info"].includes(String(raw?.severity))
     ? (String(raw.severity) as NormalizedFinding["severity"])
@@ -311,10 +558,6 @@ export function validateAiFinding(
   const confidence = ["high", "medium", "low"].includes(String(raw?.confidence))
     ? (String(raw.confidence) as NormalizedFinding["confidence"])
     : "low";
-
-  const cited = typeof raw?.evidence === "string" ? raw.evidence.trim() : "";
-  const evidenceMatches = cited.length > 0 && actual.toLowerCase().includes(cited.toLowerCase().slice(0, 80));
-
   const finding = buildFinding({
     source: "ai",
     tool: `gemini:${model}`,
@@ -324,36 +567,92 @@ export function validateAiFinding(
     file: relPath,
     line,
     severity,
-    confidence: evidenceMatches ? confidence : "low",
-    cwe: Array.isArray(raw?.cwe) ? raw.cwe.map(String).filter((value: string) => /^CWE-\d+$/.test(value)) : [],
+    confidence,
+    cwe: cweCheck.cwe,
     title: String(raw?.title ?? "AI security finding").slice(0, 200),
     description: String(raw?.description ?? "").slice(0, 2000),
     remediation: typeof raw?.remediation === "string" ? raw.remediation : null,
-    raw: { model, evidenceMatches },
+    raw: { model, evidenceMatches: true },
   });
   if (!finding) return { finding: null, reason: "normalization failed" };
-  if (!evidenceMatches) finding.validation = "potential";
-  const status = normalizeAiStatus(raw?.status ?? (evidenceMatches ? "strong-evidence" : "needs-manual-verification"));
-  const steps = toStringList(raw?.sourceToSink, 8);
-  const path = steps.map((step, index) => ({
-    kind: index === 0 ? "source" : index === steps.length - 1 ? "sink" : "propagation",
-    file: relPath,
-    line,
-    method: String(raw?.title ?? "ai"),
-    evidence: step,
-  }));
+
+  const rawStatus = normalizeAiStatus(raw?.status ?? (evidenceMatched ? "strong-evidence" : "needs-manual-verification"));
+  const traceFiles = new Set(traceSteps.map((step) => step.file));
+  const allTraceConfirmed = traceSteps.length > 0 && traceSteps.every((step) => step.confirmed);
+  const unconfirmedTrace = traceSteps.length - traceSteps.filter((step) => step.confirmed).length;
+  const crossFileClaim = traceFiles.size > 1;
+  let status = rawStatus;
+  let evidenceStatus: "confirmed" | "ai-inference" | "unverified-hypothesis" = "confirmed";
+  let partial = false;
+  if (traceSteps.length > 0) {
+    if (!allTraceConfirmed) {
+      evidenceStatus = unconfirmedTrace === traceSteps.length ? "unverified-hypothesis" : "ai-inference";
+      partial = true;
+      if (crossFileClaim && (status === "confirmed" || status === "strong-evidence")) status = "needs-manual-verification";
+      else if (!crossFileClaim && status === "confirmed" && unconfirmedTrace > 0) status = "strong-evidence";
+    }
+  } else {
+    partial = true;
+    evidenceStatus = legacySteps.length > 0 ? "ai-inference" : "confirmed";
+    if (legacySteps.length > 0 && status === "confirmed") status = "strong-evidence";
+  }
+
+  const path = traceSteps.length > 0
+    ? traceSteps.map((step, index) => ({
+        kind: index === 0 ? "source" : index === traceSteps.length - 1 ? "sink" : "propagation",
+        file: step.file,
+        line: step.line,
+        method: step.method,
+        evidence: `${step.relationship ? `[${step.relationship}] ` : ""}${step.confirmed ? "" : "[unverified] "}${step.evidence}`.slice(0, 300),
+      }))
+    : legacySteps.map((step, index) => ({
+        kind: index === 0 ? "source" : index === legacySteps.length - 1 ? "sink" : "propagation",
+        file: relPath,
+        line,
+        method: String(raw?.title ?? "ai"),
+        evidence: step,
+      }));
+
+  const missingContext = [...toStringList(raw?.missingContext, 6), ...toStringList(raw?.uncertainties, 6)];
+  const limitations = [
+    "AI-proposed analysis; cited source lines and evidence are validated, but runtime exploitability is not proven.",
+    ...(partial ? [crossFileClaim ? "cross-file source-to-sink path is not fully supported by the supplied context; unverified steps are marked" : "source-to-sink path is incomplete in the supplied context"] : []),
+    ...(traceSteps.length > 0 && unconfirmedTrace > 0 ? [`${unconfirmedTrace} of ${traceSteps.length} trace step(s) were not confirmed in the supplied context`] : []),
+    ...missingContext.map((item) => `Missing or uncertain context: ${item}`),
+    ...toStringList(raw?.exploitabilityConditions, 4).map((item) => `Exploitability condition: ${item}`),
+    ...toStringList(raw?.transformations, 4).map((item) => `Transformation: ${item}`),
+  ];
+
   finding.analysis = {
     engine: `ai:${model}`,
     status,
     endpoint: typeof raw?.endpoint === "string" ? raw.endpoint.slice(0, 200) : null,
     path,
-    guards: toStringList(raw?.guards, 8).map((guard) => ({ kind: "guard", file: relPath, line, method: String(raw?.title ?? "ai"), evidence: guard })),
-    sanitizers: [],
-    limitations: [
-      "AI-proposed analysis; source line existence is validated, but runtime exploitability is not proven.",
-      ...toStringList(raw?.exploitabilityConditions, 4).map((item) => `Exploitability condition: ${item}`),
-    ],
+    guards: guardSteps.filter((step) => step.kind === "guard"),
+    sanitizers: guardSteps.filter((step) => step.kind === "sanitizer"),
+    limitations,
+    partial,
+    evidenceStatus,
+    missingContext,
+    confirmedTraceSteps: traceSteps.filter((step) => step.confirmed).length,
+    totalTraceSteps: traceSteps.length,
   };
+  const locations: Array<{ file: string; line: number; source: string; role: string }> = [];
+  const seenLocations = new Set<string>();
+  for (const item of [...traceSteps.map((step) => ({ file: step.file, line: step.line })), ...affectedFiles.filter((item): item is { file: string; line: number } => typeof item.line === "number")]) {
+    const key = `${item.file}:${item.line}`;
+    if (seenLocations.has(key)) continue;
+    seenLocations.add(key);
+    locations.push({ ...item, source: "ai-trace", role: "ai-trace" });
+  }
+  if (locations.length > 0) {
+    const existing = finding.relatedLocations ?? [];
+    const merged: Array<{ file: string; line: number; source?: string; role?: string }> = [...existing];
+    for (const location of locations) {
+      if (!merged.some((entry) => entry.file === location.file && entry.line === location.line)) merged.push(location);
+    }
+    finding.relatedLocations = merged;
+  }
   return { finding, reason: null };
 }
 
@@ -422,6 +721,28 @@ function architecturePrompt(
   ].join("\n");
 }
 
+/** Related signatures only for files this batch points to (outgoing context), so a shared infrastructure file does not pull unrelated consumers into dependency hashes. */
+function outgoingRelatedContext(
+  context: DotnetSecurityContext | null,
+  batchFiles: string[],
+  semanticGraph?: SemanticGraph | null,
+) {
+  if (!context) return [];
+  const fileSet = new Set(batchFiles);
+  const outgoing = new Set<string>();
+  const IGNORED = new Set(["contains-file", "project-reference", "route-to"]);
+  for (const rel of semanticGraph?.relationships ?? []) {
+    if (!rel.resolved || !rel.to || IGNORED.has(rel.type)) continue;
+    if (rel.type === "injects" && /dbcontext/i.test(rel.to)) continue;
+    if (fileSet.has(rel.from) && !fileSet.has(rel.to)) outgoing.add(rel.to);
+  }
+  for (const edge of context.edges) {
+    if (!edge.to) continue;
+    if (fileSet.has(edge.from) && !fileSet.has(edge.to)) outgoing.add(edge.to);
+  }
+  return relatedContextSnippets(context, batchFiles).filter((entry) => outgoing.has(entry.path));
+}
+
 function modulePrompt(
   batch: ContextBatch,
   architecture: AiArchitecture | null,
@@ -429,7 +750,7 @@ function modulePrompt(
   semanticGraph?: SemanticGraph | null,
   dataflow?: DataflowResult | null,
 ): string {
-  const related = context ? relatedContextSnippets(context, batch.files) : [];
+  const related = outgoingRelatedContext(context, batch.files, semanticGraph);
   const fileSet = new Set(batch.files);
   const graphRelations = (semanticGraph?.relationships ?? [])
     .filter((rel) => fileSet.has(rel.from) || (rel.to !== null && fileSet.has(rel.to)))
@@ -457,7 +778,11 @@ function modulePrompt(
     "A helper or attribute name does not prove authorization; require evidence of the check, user/resource identity, and ownership/tenant predicate.",
     "For each serious issue, state the source-to-sink path, guards checked, supporting and contradicting evidence, and an honest verification status.",
     "If you need another file or line to verify a hypothesis, add bounded contextRequests (max 4) to your JSON response; do not request whole files.",
-    `Files: ${batch.files.join(", ")}`,
+    "Investigation context manifest (exact files, line ranges and selection reasons):",
+    ...batch.entries.map((entry) => `- ${entry.file} lines ${entry.ranges.map((range) => `${range.start}-${range.end}`).join(",")} [${entry.role}]${entry.truncated ? " [truncated]" : ""} why=${entry.reason}`),
+    `Context groups: ${batch.groups.map((group) => `${group.kind}: ${group.reason}`).join(" | ") || "none"}`,
+    `Estimated input tokens: ${batch.estimatedTokens}; context budget tokens: ${batch.budgetTokens}.`,
+    "Only the listed ranges are supplied. If a cross-file step is not in the supplied ranges, mark it unconfirmed and report missingContext. Do not claim a complete source-to-sink path from disconnected snippets.",
     endpointLines.length > 0 ? `Endpoints in this batch:\n${endpointLines.join("\n")}` : "",
     graphRelations.length > 0 ? `Source-derived relationships touching this batch:\n${graphRelations.join("\n")}` : "",
     dataflowLines.length > 0 ? `Deterministic dataflow evidence touching this batch (verify, do not trust blindly):\n${dataflowLines.join("\n")}` : "",
@@ -474,15 +799,18 @@ function investigationPrompt(
   dataflow?: DataflowResult | null,
   hypotheses: AiHypothesis[] = [],
 ): string {
-  const list = localFindings.slice(0, 25).map((finding) => {
+  const fileSet = new Set(batch.files);
+  const relevantFindings = localFindings.filter((finding) => fileSet.has(finding.file));
+  const list = (relevantFindings.length > 0 ? relevantFindings : localFindings).slice(0, 25).map((finding) => {
     const analysis = finding.analysis
       ? ` dataflowStatus=${finding.analysis.status} guards=${finding.analysis.guards.map((g) => g.evidence).join("; ") || "none"}`
       : "";
     return `- ${finding.provenance[0]?.tool ?? "scanner"} ${finding.file}:${finding.line} ${finding.title}${analysis}`;
   });
   const dfLines = (dataflow?.findings ?? [])
+    .filter((finding) => fileSet.has(finding.file) || finding.path.some((step) => fileSet.has(step.file)))
     .slice(0, 20)
-    .map((finding) => `- ${finding.ruleId} ${finding.file}:${finding.line} status=${finding.status} guards=${finding.guards.map((g) => g.evidence).join("; ") || "none"}`);
+    .map((finding) => `- ${finding.ruleId} ${finding.file}:${finding.line} status=${finding.status} path=${finding.path.map((step) => `${step.file}:${step.line}:${step.method}`).join(" -> ")} guards=${finding.guards.map((g) => g.evidence).join("; ") || "none"}`);
   return [
     architecture ? `Architecture summary: ${architecture.summary}` : "",
     "Local scanners and deterministic dataflow reported these findings:",
@@ -495,7 +823,9 @@ function investigationPrompt(
     "Also report any additional vulnerability in the same code path, with source-to-sink evidence.",
     'Reply as JSON: {"assessments":[{"file":"...","line":1,"status":"confirmed|strong-evidence|potential|needs-manual-verification|not-exploitable|unresolved","reason":"...","supportingEvidence":["..."],"contradictingEvidence":["..."]}],"findings":[...],"hypotheses":[...],"contextRequests":[]}',
     "",
-    `Files: ${batch.files.join(", ")}`,
+    "Investigation context manifest (exact files, line ranges and selection reasons):",
+    ...batch.entries.map((entry) => `- ${entry.file} lines ${entry.ranges.map((range) => `${range.start}-${range.end}`).join(",")} [${entry.role}]${entry.truncated ? " [truncated]" : ""} why=${entry.reason}`),
+    `Estimated input tokens: ${batch.estimatedTokens}; context budget tokens: ${batch.budgetTokens}.`,
     batch.content,
   ].filter(Boolean).join("\n");
 }
@@ -529,8 +859,46 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       pendingFiles: [],
       deferredFiles: [],
       coveragePercent: 0,
-      limits: { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 64, maxTotalFiles: 10_000 },
+      limits: {
+        maxFilesPerBatch: 8,
+        maxCharsPerBatch: 60_000,
+        maxBatches: 64,
+        maxTotalFiles: 10_000,
+        maxContextTokens: 128_000,
+        inputTokens: 115_712,
+        reservedOutputTokens: 8_192,
+        promptOverheadTokens: 4_096,
+      },
       indexTruncated: false,
+      dispositions: [],
+      excludedFileReasons: [],
+      totals: { eligible: 0, analyzed: 0, includedInCompletedBatch: 0, pending: 0, deferred: 0, failed: 0, excluded: 0, unsupported: 0, unaccounted: 0 },
+      unaccountedFiles: 0,
+      truncatedFiles: [],
+      contextBudget: {
+        maxContextTokens: 128_000,
+        inputTokens: 115_712,
+        reservedOutputTokens: 8_192,
+        promptOverheadTokens: 4_096,
+        maxCharsPerBatch: 60_000,
+        charsPerToken: 4,
+      },
+      deferredPlanFiles: [],
+    },
+    context: {
+      budget: {
+        maxContextTokens: 128_000,
+        inputTokens: 115_712,
+        reservedOutputTokens: 8_192,
+        promptOverheadTokens: 4_096,
+        maxCharsPerBatch: 60_000,
+        charsPerToken: 4,
+      },
+      batches: [],
+      excluded: [],
+      deferred: [],
+      truncatedFiles: [],
+      unresolvedRelationships: [],
     },
     budget: {
       maxBatchesPerCycle: 64,
@@ -596,6 +964,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
     return answer.text;
   };
+  const executionSnapshot = () => lastExecution;
 
   const index = buildRepositoryContextIndex(options.targetDir);
   const plan = planContextCoverage(index, {
@@ -603,8 +972,17 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     maxFilesPerBatch: options.maxFilesPerBatch,
     maxCharsPerBatch: options.maxCharsPerBatch,
     maxTotalFiles: options.maxTotalFiles,
+    semanticGraph: options.semanticGraph ?? null,
+    dataflow: options.dataflow ?? null,
+    localFindings: options.localFindings,
+    maxContextTokens: options.maxContextTokens,
+    reservedOutputTokens: options.reservedOutputTokens,
+    promptOverheadTokens: options.promptOverheadTokens,
+    chunkOverlapLines: options.chunkOverlapLines,
   });
   const batches = plan.batches;
+  const contextBatchOrder: ContextBatch[] = [...batches];
+  const contextBatchStageIds = new Map<ContextBatch, string>(batches.map((batch) => [batch, `ai:${batch.id}`]));
   const indexByPath = new Map(index.files.map((file) => [file.path, file]));
   const dotnetContext = buildDotnetSecurityContext(index.files.map((file) => ({ path: file.path, content: file.content })));
   result.dotnetContext = dotnetContext;
@@ -623,6 +1001,45 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       maxBatches: maxBatchesPerCycle,
     },
     indexTruncated: index.truncated,
+    dispositions: [],
+    excludedFileReasons: plan.excludedFiles,
+    totals: { eligible: plan.totalEligible, analyzed: 0, includedInCompletedBatch: 0, pending: 0, deferred: 0, failed: 0, excluded: 0, unsupported: 0, unaccounted: 0 },
+    unaccountedFiles: 0,
+    truncatedFiles: plan.truncatedFiles,
+    contextBudget: plan.budget,
+    deferredPlanFiles: plan.deferredFiles,
+  };
+  result.context = {
+    budget: plan.budget,
+    batches: [],
+    excluded: plan.excludedFiles,
+    deferred: plan.deferredFiles,
+    truncatedFiles: plan.truncatedFiles,
+    unresolvedRelationships: plan.unresolvedRelationships,
+  };
+  const stageMeta = new Map<string, { provider: string | null; model: string | null; usage: AiStageUsage | null; contextHash: string | null }>();
+  const buildFindingContext = (batch: ContextBatch): AiFindingContext => ({
+    suppliedFiles: new Set(batch.files),
+    selectedRanges: new Map(batch.entries.map((entry) => [entry.file, entry.ranges])),
+  });
+  const stageContextFields = (batch: ContextBatch, relatedPaths: string[]) => {
+    const selectedRanges = Object.fromEntries(batch.entries.map((entry) => [entry.file, entry.ranges]));
+    const selectedReasons = Object.fromEntries(batch.entries.map((entry) => [entry.file, entry.reason]));
+    const contextFiles = [...new Set([...batch.files, ...relatedPaths])];
+    const contextFileHashes = Object.fromEntries(contextFiles.map((file) => [file, indexByPath.get(file)?.sha256 ?? null]));
+    const touchingDataflow = (options.dataflow?.findings ?? []).filter((finding) =>
+      batch.files.includes(finding.file) || finding.path.some((step) => batch.files.includes(step.file)));
+    const touchingRelations = (options.semanticGraph?.relationships ?? []).filter((rel) =>
+      batch.files.includes(rel.from) || (rel.to !== null && batch.files.includes(rel.to)));
+    const contextHash = createHash("sha256").update(JSON.stringify({
+      promptVersion: AI_PROMPT_VERSION,
+      entries: batch.entries.map((entry) => ({ file: entry.file, ranges: entry.ranges, role: entry.role })),
+      contextFileHashes,
+      semanticGraphFingerprint: options.semanticGraph?.fingerprint ?? null,
+      relations: touchingRelations.map((rel) => `${rel.id}:${rel.type}:${rel.from}:${rel.to}:${rel.resolved}`),
+      dataflow: touchingDataflow.map((finding) => `${finding.ruleId}:${finding.file}:${finding.line}:${finding.status}:${finding.path.map((step) => `${step.file}:${step.line}`).join("->")}`),
+    })).digest("hex").slice(0, 32);
+    return { selectedRanges, selectedReasons, contextFileHashes, contextHash };
   };
   const contextFingerprint = createHash("sha256").update(JSON.stringify({
     commitSha: options.commitSha ?? null,
@@ -650,33 +1067,51 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     errorClass: string | null;
     architecture?: AiArchitecture | null;
     cycle?: number | null;
-  }): StageRecord => ({
-    id: input.id,
-    type: input.type,
-    status: input.status,
-    // The model that actually ran the stage when the server reports it.
-    model: lastExecution?.model ?? model,
-    files: input.files,
-    findings: input.findings,
-    startedAt: input.startedAt,
-    completedAt: input.completedAt,
-    error: input.error,
-    errorClass: input.errorClass,
-    runId: null,
-    targetDir: options.targetDir,
-    commitSha: options.commitSha ?? null,
-    profile: options.profile ?? null,
-    configHash: options.configHash ?? null,
-    architecture: input.architecture ?? null,
-    provider: lastExecution?.provider ?? null,
-    usage: lastExecution?.usage ?? null,
-    requestId: lastExecution?.requestId ?? null,
-    attempts: 1,
-    contextFingerprint,
-    fileHashes: Object.fromEntries(input.files.map((file) => [file, indexByPath.get(file)?.sha256 ?? null])),
-    cycle: input.cycle ?? currentCycle ?? null,
-    promptVersion: AI_PROMPT_VERSION,
-  });
+    batch?: ContextBatch;
+    relatedPaths?: string[];
+  }): StageRecord => {
+    const contextFields = input.batch ? stageContextFields(input.batch, input.relatedPaths ?? []) : null;
+    return {
+      id: input.id,
+      type: input.type,
+      status: input.status,
+      // The model that actually ran the stage when the server reports it.
+      model: lastExecution?.model ?? model,
+      files: input.files,
+      findings: input.findings,
+      startedAt: input.startedAt,
+      completedAt: input.completedAt,
+      error: input.error,
+      errorClass: input.errorClass,
+      runId: null,
+      targetDir: options.targetDir,
+      commitSha: options.commitSha ?? null,
+      profile: options.profile ?? null,
+      configHash: options.configHash ?? null,
+      architecture: input.architecture ?? null,
+      provider: lastExecution?.provider ?? null,
+      usage: lastExecution?.usage ?? null,
+      requestId: lastExecution?.requestId ?? null,
+      attempts: 1,
+      contextFingerprint,
+      fileHashes: Object.fromEntries(input.files.map((file) => [file, indexByPath.get(file)?.sha256 ?? null])),
+      cycle: input.cycle ?? currentCycle ?? null,
+      promptVersion: AI_PROMPT_VERSION,
+      ...(input.batch
+        ? {
+            batchId: input.batch.id,
+            contentKey: input.batch.contentKey,
+            selectedRanges: contextFields?.selectedRanges ?? null,
+            selectedReasons: contextFields?.selectedReasons ?? null,
+            contextBudget: plan.budget,
+            estimatedTokens: input.batch.estimatedTokens,
+            contextTruncated: input.batch.truncated,
+            contextHash: contextFields?.contextHash ?? null,
+            contextFileHashes: contextFields?.contextFileHashes ?? null,
+          }
+        : {}),
+    };
+  };
 
   const classifyError = (error: unknown): { status: "failed" | "unknown"; errorClass: string | null; message: string; stop: boolean } => {
     const message = error instanceof Error ? error.message : String(error);
@@ -742,8 +1177,11 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       const line = Number(item?.line ?? 0);
       const status = normalizeAiStatus(item?.status ?? item?.assessment);
       const reason = String(item?.reason ?? "").slice(0, 400);
-      const matched = localFindings.find((finding) => finding.file === file && finding.line === line)
-        ?? localFindings.find((finding) => finding.file === file);
+      const itemFingerprint = typeof item?.fingerprint === "string" ? item.fingerprint : "";
+      const sameFileFindings = localFindings.filter((finding) => finding.file === file);
+      const matched = (itemFingerprint ? localFindings.find((finding) => finding.fingerprint === itemFingerprint) : undefined)
+        ?? localFindings.find((finding) => finding.file === file && finding.line === line)
+        ?? (sameFileFindings.length === 1 ? sameFileFindings[0] : undefined);
       const rawLabel = item?.status ?? item?.assessment ?? "unknown";
       result.assessments.push({
         fingerprint: matched?.fingerprint ?? "",
@@ -820,20 +1258,21 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   }
 
   const localFindingsForCapture = () => options.localFindings ?? [];
-  const collect = (parsed: any, stageId: string, stage: AiStage, files: string[]) => {
+  const collect = (parsed: any, stageId: string, stage: AiStage, files: string[], context?: AiFindingContext) => {
     captureStructured(parsed, stageId, files, localFindingsForCapture());
     const rawFindings = Array.isArray(parsed?.findings) ? parsed.findings : [];
     let accepted = 0;
     for (const raw of rawFindings) {
-      const { finding, reason } = validateAiFinding(raw, options.targetDir, model);
+      const { finding, reason } = validateAiFinding(raw, options.targetDir, model, context);
       if (finding) {
         const supporting = toStringList(raw?.supportingEvidence);
         const contradicting = toStringList(raw?.contradictingEvidence);
-        if (supporting.length || contradicting.length) {
+        const traceEvidence = (finding.analysis?.path ?? []).map((step) => `${step.file}:${step.line} ${step.evidence}`).slice(0, 8);
+        if (supporting.length || contradicting.length || traceEvidence.length) {
           finding.aiAssessment = {
             status: finding.analysis?.status ?? "needs-manual-verification",
             reason: `AI investigation: ${String(raw?.description ?? "").slice(0, 240)}`,
-            supportingEvidence: supporting,
+            supportingEvidence: supporting.length > 0 ? supporting : traceEvidence,
             contradictingEvidence: contradicting,
           };
         }
@@ -850,14 +1289,15 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     result.stages.push({ id: stageId, stage, status: "completed", findings: accepted, error: null, files });
   };
 
-  const reviewBatch = async (batch: ContextBatch, stage: AiStage, user: string, stageId: string) => {
+  const reviewBatch = async (batch: ContextBatch, stage: AiStage, user: string, stageId: string, context?: AiFindingContext, relatedPaths: string[] = []) => {
     const startedAt = new Date().toISOString();
+    const contextFields = stageContextFields(batch, relatedPaths);
     progress(`${stageId} (${batch.files.length} file(s))`);
     if (resumed.has(stageId)) {
       result.stages.push({ id: stageId, stage, status: "completed", findings: 0, error: null, files: batch.files });
       return;
     }
-    persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
+    persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null, batch, relatedPaths }));
     try {
       let text = await runTransport({ system: SYSTEM_PROMPT, user, stage, stageId });
       recordTransmission(batch.files);
@@ -907,14 +1347,16 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       }
       if (!parsed) {
         result.stages.push({ id: stageId, stage, status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
-        persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
+        stageMeta.set(stageId, { provider: lastExecution?.provider ?? null, model: lastExecution?.model ?? model, usage: lastExecution?.usage ?? null, contextHash: contextFields.contextHash });
+        persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output", batch, relatedPaths }));
         return;
       }
       const before = result.findings.length;
-      collect(parsed, stageId, stage, batch.files);
+      collect(parsed, stageId, stage, batch.files, context);
       const accepted = result.findings.length - before;
       const stageFindings = result.findings.slice(before);
-      persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "completed", files: batch.files, findings: stageFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+      stageMeta.set(stageId, { provider: lastExecution?.provider ?? null, model: lastExecution?.model ?? model, usage: lastExecution?.usage ?? null, contextHash: contextFields.contextHash });
+      persistStage?.(makeStageRecord({ id: stageId, type: stage, status: "completed", files: batch.files, findings: stageFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null, batch, relatedPaths }));
       const last = result.stages[result.stages.length - 1];
       if (last && last.id === stageId) last.findings = accepted;
     } catch (error) {
@@ -927,7 +1369,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         error: classified.message,
         files: batch.files,
       });
-      persistStage?.(makeStageRecord({ id: stageId, type: stage, status: classified.status, files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass }));
+      stageMeta.set(stageId, { provider: lastExecution?.provider ?? null, model: lastExecution?.model ?? model, usage: lastExecution?.usage ?? null, contextHash: contextFields.contextHash });
+      persistStage?.(makeStageRecord({ id: stageId, type: stage, status: classified.status, files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass, batch, relatedPaths }));
       if (classified.stop) stopAll = true;
     }
   };
@@ -956,7 +1399,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         continue;
       }
       cyclesRun = Math.max(cyclesRun, cycle);
-      await reviewBatch(batch, "module", modulePrompt(batch, result.architecture, dotnetContext, options.semanticGraph, options.dataflow), stageId);
+      const relatedPaths = outgoingRelatedContext(dotnetContext, batch.files, options.semanticGraph).map((entry) => entry.path);
+      await reviewBatch(batch, "module", modulePrompt(batch, result.architecture, dotnetContext, options.semanticGraph, options.dataflow), stageId, buildFindingContext(batch), relatedPaths);
     } finally {
       currentCycle = null;
     }
@@ -977,10 +1421,31 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       const edgeLines = dotnetContext.edges.slice(0, 80).map((edge) => `- ${edge.from} --${edge.relation}--> ${edge.target} (${edge.confidence})`);
       const controlLines = dotnetContext.authControls.slice(0, 40).map((control) => `- ${control.file}:${control.line} [${control.kind}] ${control.evidence}`);
       const findingLines = result.findings.slice(0, 80).map((finding) => `- ${finding.file}:${finding.line} ${finding.severity} ${finding.title}`);
+      const reconcileRanges = new Map<string, Array<{ start: number; end: number }>>();
+      for (const stage of result.stages) {
+        if (stage.status !== "completed" || stage.stage !== "module") continue;
+        const reviewed = batches.find((batch) => `ai:${batch.id}` === stage.id);
+        if (!reviewed) continue;
+        for (const entry of reviewed.entries) {
+          const ranges = reconcileRanges.get(entry.file) ?? [];
+          for (const range of entry.ranges) {
+            if (!ranges.some((existing) => existing.start === range.start && existing.end === range.end)) ranges.push({ ...range });
+          }
+          reconcileRanges.set(entry.file, ranges);
+        }
+      }
+      const reconcileContext: AiFindingContext = {
+        suppliedFiles: new Set(reconcileRanges.keys()),
+        selectedRanges: reconcileRanges,
+      };
+      const reconcileManifestLines = [...reconcileRanges.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([file, ranges]) => `- ${file} lines ${ranges.map((range) => `${range.start}-${range.end}`).join(",")}`);
       const user = [
         result.architecture ? `Architecture summary: ${result.architecture.summary}` : "",
         "Reconcile findings across all module batches. Connect findings in the same data/execution flow, look for security controls located in other files, and revise potential authorization/tenant findings only with concrete evidence.",
         "Do not treat a method name or attribute alone as proof. Keep uncertainty explicit when relationships are unresolved.",
+        "Investigation context manifest (completed module batches only):",
+        reconcileManifestLines.join("\n") || "- none",
+        "Only the listed files and line ranges were supplied. Do not claim cross-file steps outside them as confirmed; report missingContext.",
         "Source-derived relationships:",
         edgeLines.join("\n") || "- none resolved",
         "Authorization/tenant controls found:",
@@ -1012,7 +1477,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         const parsed = parseJsonObject(text);
         if (parsed) {
           const before = result.findings.length;
-          collect(parsed, stageId, "reconciliation", []);
+          collect(parsed, stageId, "reconciliation", [], reconcileContext);
           const stageFindings = result.findings.slice(before);
           persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: "completed", files: [], findings: stageFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
         } else {
@@ -1031,23 +1496,54 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const localFindings = (options.localFindings ?? []).filter((finding) => finding.source !== "ai");
   if (!stopAll && localFindings.length > 0) {
     const related = new Set(localFindings.map((finding) => finding.file));
+    for (const rel of options.semanticGraph?.relationships ?? []) {
+      if (!rel.resolved || !rel.to) continue;
+      if (related.has(rel.from) || related.has(rel.to)) {
+        if (indexByPath.has(rel.from)) related.add(rel.from);
+        if (indexByPath.has(rel.to)) related.add(rel.to);
+      }
+    }
+    for (const finding of options.dataflow?.findings ?? []) {
+      const flowFiles = [finding.file, ...finding.path.map((step) => step.file)];
+      if (flowFiles.some((file) => related.has(file))) {
+        for (const file of flowFiles) if (indexByPath.has(file)) related.add(file);
+      }
+    }
     const investigationFiles = index.files.filter((file) => related.has(file.path));
     if (investigationFiles.length > 0) {
-      const [batch] = planContextBatches(
+      const [plannedBatch] = planContextBatches(
         { ...index, files: investigationFiles },
-        { maxFilesPerBatch: 8, maxCharsPerBatch: 60_000, maxBatches: 2 },
+        {
+          maxFilesPerBatch: 8,
+          maxCharsPerBatch: options.maxCharsPerBatch ?? 60_000,
+          maxBatches: 2,
+          semanticGraph: options.semanticGraph ?? null,
+          dataflow: options.dataflow ?? null,
+          localFindings,
+          maxContextTokens: options.maxContextTokens,
+          reservedOutputTokens: options.reservedOutputTokens,
+          promptOverheadTokens: options.promptOverheadTokens,
+          chunkOverlapLines: options.chunkOverlapLines,
+        },
       );
+      // Investigation is its own stage/batch identity; do not collide with module batch IDs.
+      const batch = plannedBatch ? { ...plannedBatch, id: "investigation" } : plannedBatch;
       if (batch) {
         const stageId = "ai:investigation";
+        contextBatchOrder.push(batch);
+        contextBatchStageIds.set(batch, stageId);
+        const investigationRelatedPaths = outgoingRelatedContext(dotnetContext, batch.files, options.semanticGraph).map((entry) => entry.path);
+        const investigationContext = buildFindingContext(batch);
+        const investigationContextFields = stageContextFields(batch, investigationRelatedPaths);
         if (resumed.has(stageId)) {
           result.stages.push({ id: stageId, stage: "investigation", status: "completed", findings: 0, error: null, files: batch.files });
         } else if (checkBudget()) {
           stopAll = true;
           result.stages.push({ id: stageId, stage: "investigation", status: "pending", findings: 0, error: null, files: batch.files });
-          persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
+          persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null, batch, relatedPaths: investigationRelatedPaths }));
         } else {
           const startedAt = new Date().toISOString();
-          persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null }));
+          persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "running", files: batch.files, findings: [], startedAt, completedAt: null, error: null, errorClass: null, batch, relatedPaths: investigationRelatedPaths }));
           try {
             const text = await runTransport({
               system: SYSTEM_PROMPT,
@@ -1059,12 +1555,14 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
             const parsed = parseJsonObject(text);
             if (parsed) {
               const beforeInv = result.findings.length;
-              collect(parsed, stageId, "investigation", batch.files);
+              collect(parsed, stageId, "investigation", batch.files, investigationContext);
               const invFindings = result.findings.slice(beforeInv);
-              persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "completed", files: batch.files, findings: invFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null }));
+              stageMeta.set(stageId, { provider: executionSnapshot()?.provider ?? null, model: executionSnapshot()?.model ?? model, usage: executionSnapshot()?.usage ?? null, contextHash: investigationContextFields.contextHash });
+              persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "completed", files: batch.files, findings: invFindings, startedAt, completedAt: new Date().toISOString(), error: null, errorClass: null, batch, relatedPaths: investigationRelatedPaths }));
             } else {
               result.stages.push({ id: stageId, stage: "investigation", status: "failed", findings: 0, error: "response was not valid JSON", files: batch.files });
-              persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output" }));
+              stageMeta.set(stageId, { provider: executionSnapshot()?.provider ?? null, model: executionSnapshot()?.model ?? model, usage: executionSnapshot()?.usage ?? null, contextHash: investigationContextFields.contextHash });
+              persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "failed", files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: "response was not valid JSON", errorClass: "unusable_output", batch, relatedPaths: investigationRelatedPaths }));
             }
           } catch (error) {
             const classified = classifyError(error);
@@ -1076,7 +1574,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
               error: classified.message,
               files: batch.files,
             });
-            persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: classified.status, files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass }));
+            stageMeta.set(stageId, { provider: executionSnapshot()?.provider ?? null, model: executionSnapshot()?.model ?? model, usage: executionSnapshot()?.usage ?? null, contextHash: investigationContextFields.contextHash });
+            persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: classified.status, files: batch.files, findings: [], startedAt, completedAt: new Date().toISOString(), error: classified.message, errorClass: classified.errorClass, batch, relatedPaths: investigationRelatedPaths }));
             if (classified.stop) stopAll = true;
           }
         }
@@ -1126,6 +1625,103 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   result.coverage.pendingFiles = pendingEntries.sort((a, b) => a.file.localeCompare(b.file));
   result.coverage.deferredFiles = [...deferred.entries()].map(([file, reason]) => ({ file, reason })).sort((a, b) => a.file.localeCompare(b.file));
   result.coverage.coveragePercent = result.coverage.eligibleFiles > 0 ? Math.round((analyzed.size / result.coverage.eligibleFiles) * 100) : 100;
+
+  const batchIdByFile = new Map<string, string>();
+  const stageErrorByFile = new Map<string, string>();
+  for (const stage of result.stages) {
+    if (stage.stage !== "module" && stage.stage !== "investigation") continue;
+    for (const file of stage.files) {
+      if (stage.status === "completed") batchIdByFile.set(file, stage.id);
+      else if (!batchIdByFile.has(file)) {
+        batchIdByFile.set(file, stage.id);
+        if (stage.error) stageErrorByFile.set(file, stage.error);
+      }
+    }
+  }
+  const pendingMap = new Map(result.coverage.pendingFiles.map((entry) => [entry.file, entry.reason]));
+  const deferredMap = new Map(result.coverage.deferredFiles.map((entry) => [entry.file, entry.reason]));
+  const planDeferredMap = new Map(plan.deferredFiles.map((entry) => [entry.file, entry.reason]));
+  const dispositions: AiFileDisposition[] = [];
+  let unaccounted = 0;
+  for (const file of index.files) {
+    const filePath = file.path;
+    if (analyzed.has(filePath)) {
+      dispositions.push({ file: filePath, status: "analyzed", reason: "ai-stage-completed", bucket: "eligible", batchId: batchIdByFile.get(filePath) ?? null, includedInCompletedBatch: true });
+    } else if (failedFiles.has(filePath)) {
+      dispositions.push({ file: filePath, status: "failed", reason: stageErrorByFile.get(filePath) ?? "ai-stage-failed", bucket: "eligible", batchId: batchIdByFile.get(filePath) ?? null, includedInCompletedBatch: false });
+    } else if (pendingMap.has(filePath)) {
+      dispositions.push({ file: filePath, status: "pending", reason: pendingMap.get(filePath) ?? "pending", bucket: "eligible", batchId: batchIdByFile.get(filePath) ?? null, includedInCompletedBatch: false });
+    } else if (deferredMap.has(filePath) || planDeferredMap.has(filePath)) {
+      const reason = deferredMap.get(filePath) ?? planDeferredMap.get(filePath) ?? "deferred";
+      dispositions.push({ file: filePath, status: "deferred", reason, bucket: "eligible", batchId: null, includedInCompletedBatch: false });
+    } else {
+      unaccounted += 1;
+      dispositions.push({ file: filePath, status: "pending", reason: "unaccounted-eligible-file", bucket: "eligible", batchId: null, includedInCompletedBatch: false });
+    }
+  }
+  for (const entry of plan.excludedFiles) {
+    dispositions.push({
+      file: entry.file,
+      status: entry.bucket === "unsupported" ? "unsupported" : "excluded",
+      reason: entry.reason,
+      bucket: entry.bucket,
+      batchId: null,
+      includedInCompletedBatch: false,
+    });
+  }
+  result.coverage.dispositions = dispositions.sort((a, b) => a.file.localeCompare(b.file));
+  const eligibleDispositions = dispositions.filter((entry) => entry.bucket === "eligible");
+  result.coverage.totals = {
+    eligible: index.files.length,
+    analyzed: eligibleDispositions.filter((entry) => entry.status === "analyzed").length,
+    includedInCompletedBatch: eligibleDispositions.filter((entry) => entry.includedInCompletedBatch).length,
+    pending: eligibleDispositions.filter((entry) => entry.status === "pending").length,
+    deferred: eligibleDispositions.filter((entry) => entry.status === "deferred").length,
+    failed: eligibleDispositions.filter((entry) => entry.status === "failed").length,
+    excluded: dispositions.filter((entry) => entry.status === "excluded").length,
+    unsupported: dispositions.filter((entry) => entry.status === "unsupported").length,
+    unaccounted,
+  };
+  result.coverage.unaccountedFiles = unaccounted;
+  result.coverage.truncatedFiles = plan.truncatedFiles;
+  result.coverage.contextBudget = plan.budget;
+
+  const batchRecords: AiContextBatchRecord[] = [];
+  for (const batch of contextBatchOrder) {
+    const reviewedStageId = contextBatchStageIds.get(batch) ?? `ai:${batch.id}`;
+    const stage = result.stages.find((entry) => entry.id === reviewedStageId);
+    const meta = stageMeta.get(reviewedStageId);
+    const fallbackContextHash = stageContextFields(
+      batch,
+      outgoingRelatedContext(dotnetContext, batch.files, options.semanticGraph).map((entry) => entry.path),
+    ).contextHash;
+    const attempted = !resumed.has(reviewedStageId) && !!stage && ["completed", "failed", "unknown"].includes(stage.status);
+    batchRecords.push({
+      batchId: batch.id,
+      contentKey: batch.contentKey,
+      files: batch.files,
+      ranges: Object.fromEntries(batch.entries.map((entry) => [entry.file, entry.ranges])),
+      reasons: Object.fromEntries(batch.entries.map((entry) => [entry.file, entry.reason])),
+      estimatedTokens: batch.estimatedTokens,
+      budgetTokens: batch.budgetTokens,
+      truncated: batch.truncated,
+      status: (stage?.status ?? "unknown") as AiContextBatchRecord["status"],
+      attempts: attempted ? 1 : 0,
+      provider: meta?.provider ?? null,
+      model: meta?.model ?? null,
+      usage: meta?.usage ?? null,
+      error: stage?.error ?? null,
+      contextHash: meta?.contextHash ?? fallbackContextHash,
+    });
+  }
+  result.context = {
+    budget: plan.budget,
+    batches: batchRecords,
+    excluded: plan.excludedFiles,
+    deferred: plan.deferredFiles,
+    truncatedFiles: plan.truncatedFiles,
+    unresolvedRelationships: plan.unresolvedRelationships,
+  };
   result.budget = {
     maxBatchesPerCycle,
     maxCycles,

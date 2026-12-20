@@ -157,6 +157,12 @@ export interface FindingAnalysis {
   sanitizers: FindingAnalysisStep[];
   limitations: string[];
   partial?: boolean;
+  /** Distinguishes validated evidence from AI inference or unverified hypotheses. */
+  evidenceStatus?: "confirmed" | "ai-inference" | "unverified-hypothesis";
+  /** Context the investigator explicitly reported as missing or unverified. */
+  missingContext?: string[];
+  confirmedTraceSteps?: number;
+  totalTraceSteps?: number;
 }
 
 export interface FindingRelatedLocation {
@@ -173,6 +179,9 @@ export interface FindingAiAssessment {
   reason: string;
   supportingEvidence: string[];
   contradictingEvidence: string[];
+  /** True when AI disagrees with strong deterministic evidence; deterministic result is preserved. */
+  conflict?: boolean;
+  deterministicStatus?: string | null;
 }
 
 export interface FindingDependencyContext {
@@ -432,5 +441,10 @@ export interface ScanRunSummary {
     hypotheses: Array<Record<string, unknown>>;
     contextRetrievals: Array<Record<string, unknown>>;
     investigations: Array<Record<string, unknown>>;
+    assessments?: Array<Record<string, unknown>>;
+    coverage?: Record<string, unknown>;
+    contextBatches?: Array<Record<string, unknown>>;
   };
+  /** Transparent AI/deterministic reconciliation outcome (additive; deterministic findings preserved). */
+  aiReconciliation?: import("./ai-reconciliation.ts").AiReconciliationResult;
 }

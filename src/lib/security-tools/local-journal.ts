@@ -94,6 +94,29 @@ export interface StageRecord {
   cycle?: number | null;
   /** Version of the stage instructions. */
   promptVersion?: string | null;
+  /** Batch identifier and stable content key for this stage's input. */
+  batchId?: string | null;
+  contentKey?: string | null;
+  /** Exact selected code ranges and why each file entered the batch. */
+  selectedRanges?: Record<string, Array<{ start: number; end: number }>> | null;
+  selectedReasons?: Record<string, string> | null;
+  /** Files that were not included in this stage with an explicit reason. */
+  excludedFiles?: Array<{ file: string; reason: string }> | null;
+  deferredFiles?: Array<{ file: string; reason: string }> | null;
+  /** Model context budget and deterministic estimate for this stage. */
+  contextBudget?: {
+    maxContextTokens: number;
+    inputTokens: number;
+    reservedOutputTokens: number;
+    promptOverheadTokens: number;
+    maxCharsPerBatch: number;
+  } | null;
+  estimatedTokens?: number | null;
+  contextTruncated?: boolean;
+  /** Fingerprint of the complete prompt context, including related files and graph/dataflow evidence. */
+  contextHash?: string | null;
+  /** Hashes of every file whose content/signature entered this stage's prompt. */
+  contextFileHashes?: Record<string, string | null> | null;
 }
 
 export interface LoadedJournal {

@@ -66,7 +66,7 @@ test("AI continuation processes all eligible files across bounded cycles without
         assert.ok(content.length > 0);
       }
       assert.ok(Number(stage.cycle) >= 1 && Number(stage.cycle) <= 4);
-      assert.equal(stage.promptVersion, "codrevia-ai-stage-v3");
+      assert.equal(stage.promptVersion, "codrevia-ai-stage-v4");
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
