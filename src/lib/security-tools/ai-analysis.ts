@@ -1150,21 +1150,20 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     const answer = await transport(boundedRequest);
     if (typeof answer === "string") {
       lastExecution = null;
-      const estimatedOutput = Math.ceil(answer.length / 3);
-      outputTokensUsedVal += estimatedOutput;
+      outputTokensUsedVal += boundedMaxOutput;
       if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
-      // Settle ledger for string responses (estimated actual tokens)
+      // Settle ledger for string responses (retain full reservation; no authoritative usage metadata)
       if (options.runId) {
         const ledgerPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
         if (existsSync(ledgerPath2)) {
           const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
           const lastEntry = ledger.entries[ledger.entries.length - 1];
           if (lastEntry) {
-            lastEntry.actualOutputTokens = Math.ceil(answer.length / 3);
+            lastEntry.actualOutputTokens = null;
             lastEntry.status = "completed";
             lastEntry.completedAt = new Date().toISOString();
           }
-          ledger.cumulativeOutputUsed += Math.ceil(answer.length / 3);
+          ledger.cumulativeOutputUsed += boundedMaxOutput;
           mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
           const tmpPath = ledgerPath2 + "." + process.pid + ".tmp";
           writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
