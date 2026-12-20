@@ -89,6 +89,7 @@ interface MethodInfo {
   file: string;
   owner: string | null;
   name: string;
+  visibility: "public" | "private" | "protected" | "internal";
   line: number;
   returnType: string;
   params: Param[];
@@ -109,6 +110,19 @@ interface ClassInfo {
 
 const SOURCE_TYPES = /^(?:string|int|long|short|decimal|double|float|bool|Guid|DateTime)(?:\?)?$|IFormFile|IFormCollection|HttpRequest|HttpContext|Stream$/;
 const FILE_PARAM = /IFormFile|IFormFileCollection/;
+const ARCHIVE_PARAM = /ZipArchive(?:Entry)?|TarArchive|ArchiveEntry/i;
+const DATABASE_TYPES = /(?:DbCommand|SqlCommand|NpgsqlCommand|MySqlCommand|OracleCommand|DbConnection|SqlConnection|NpgsqlConnection|MySqlConnection|OracleConnection|IDbConnection|DbContext|Database)/i;
+
+function hasSecurityRelevantSink(body: string): boolean {
+  return /(?:DbCommand|SqlCommand|CommandText|FromSql|ExecuteSql|QueryAsync|\b(?:ExecuteAsync|Execute)\s*\(|ProcessStartInfo|Process\.Start|HttpClient|HttpRequestMessage|GetStringAsync|GetAsync|SendAsync|new\s+Uri\s*\(|File\.(?:ReadAll|WriteAll|Open|Create|Delete)|ExtractToFile|PhysicalFile|FileStream|Html\.Raw|HtmlString|MarkupString|Response\.Write|\bContent\s*\()/i.test(body);
+}
+
+function isStandaloneExternalBoundary(method: MethodInfo): boolean {
+  return method.visibility === "public"
+    && !method.controllerLike
+    && method.params.some((param) => param.source || ARCHIVE_PARAM.test(param.type))
+    && (hasSecurityRelevantSink(method.body) || /ProcessStartInfo/i.test(method.returnType));
+}
 
 function lineOfAt(content: string, index: number): number {
   return content.slice(0, index).split(/\r?\n/).length;
@@ -140,7 +154,7 @@ function splitParams(raw: string): Param[] {
         : /FromHeader/i.test(attrText) ? "header"
         : /FromForm/i.test(attrText) ? "form"
         : null;
-      out.push({ name: match[2], type, binding, source: Boolean(binding) || SOURCE_TYPES.test(stripGenerics(type)) || FILE_PARAM.test(type) });
+      out.push({ name: match[2], type, binding, source: Boolean(binding) || SOURCE_TYPES.test(stripGenerics(type)) || FILE_PARAM.test(type) || ARCHIVE_PARAM.test(type) });
     }
     current = "";
   };
@@ -229,10 +243,12 @@ function parseClasses(files: SourceFile[]): { classes: Map<string, ClassInfo>; m
       const returnType = headClean.replace(new RegExp(`\\b${match[2]}\\s*\\([^)]*\\)?.*$`), "").trim() || "void";
       const classInfo = owner ? classes.get(owner) : undefined;
       const controllerLike = Boolean(classInfo && (/controller/i.test(classInfo.file) || /controller/i.test(owner ?? "") || classInfo.attrs.some((attr) => /ApiController|Controller/i.test(attr)))) || /controller\.cs$/i.test(file.path);
+      const visibility = (match[0].match(/\b(public|private|protected|internal)\b/)?.[1] ?? "private") as MethodInfo["visibility"];
       const method: MethodInfo = {
         file: file.path,
         owner,
         name: match[2],
+        visibility,
         line: lineOfAt(content, index),
         returnType,
         params: splitParams(match[3] ?? ""),
@@ -252,10 +268,12 @@ function parseClasses(files: SourceFile[]): { classes: Map<string, ClassInfo>; m
       const classInfo = owner ? classes.get(owner) : undefined;
       const controllerLike = Boolean(classInfo && (/controller/i.test(classInfo.file) || /controller/i.test(owner ?? "") || classInfo.attrs.some((attr) => /ApiController|Controller/i.test(attr)))) || /controller\.cs$/i.test(file.path);
       const line = lineOfAt(content, index);
+      const visibility = (match[0].match(/\b(public|private|protected|internal)\b/)?.[1] ?? "private") as MethodInfo["visibility"];
       const method: MethodInfo = {
         file: file.path,
         owner,
         name: match[2],
+        visibility,
         line,
         returnType: match[1].trim(),
         params: splitParams(match[3] ?? ""),
@@ -279,10 +297,12 @@ function containsIdentifier(expr: string, name: string): boolean {
   return new RegExp(`(?:^|[^A-Za-z0-9_])${escapeRe(name)}(?:$|[^A-Za-z0-9_])`).test(expr);
 }
 
-function statements(body: string): Array<{ text: string; line: number }> {
-  const out: Array<{ text: string; line: number }> = [];
+function statements(body: string): Array<{ text: string; line: number; depth: number }> {
+  const out: Array<{ text: string; line: number; depth: number }> = [];
   let buffer = "";
   let startIndex = -1;
+  let startDepth = 0;
+  let braceDepth = 0;
   let quote: string | null = null;
   let escaped = false;
   for (let i = 0; i < body.length; i += 1) {
@@ -295,23 +315,36 @@ function statements(body: string): Array<{ text: string; line: number }> {
       continue;
     }
     if (ch === "\"" || ch === "'") {
-      if (startIndex < 0) startIndex = i;
+      if (startIndex < 0) { startIndex = i; startDepth = braceDepth; }
       quote = ch;
       buffer += ch;
       continue;
     }
+    if (ch === "{") {
+      if (startIndex < 0) { braceDepth += 1; continue; }
+      braceDepth += 1;
+      buffer += ch;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (startIndex < 0) continue;
+      buffer += ch;
+      continue;
+    }
     if (startIndex < 0) {
-      if (/\s/.test(ch) || ch === "{" || ch === "}") continue;
+      if (/\s/.test(ch)) continue;
       startIndex = i;
+      startDepth = braceDepth;
     }
     buffer += ch;
     if (ch === ";") {
-      if (buffer.trim()) out.push({ text: buffer.trim(), line: body.slice(0, startIndex).split(/\r?\n/).length });
+      if (buffer.trim()) out.push({ text: buffer.trim(), line: body.slice(0, startIndex).split(/\r?\n/).length, depth: startDepth });
       buffer = "";
       startIndex = -1;
     }
   }
-  if (buffer.trim()) out.push({ text: buffer.trim(), line: body.slice(0, Math.max(0, startIndex)).split(/\r?\n/).length });
+  if (buffer.trim()) out.push({ text: buffer.trim(), line: body.slice(0, Math.max(0, startIndex)).split(/\r?\n/).length, depth: startDepth });
   return out;
 }
 
@@ -337,6 +370,217 @@ function resolveTypeName(type: string, classes: Map<string, ClassInfo>): string 
   return null;
 }
 
+function receiverType(receiver: string, method: MethodInfo, ctx: AnalyzeContext): string | null {
+  const param = method.params.find((item) => item.name === receiver || item.name === receiver.replace(/^_/, ""));
+  if (param) return param.type;
+  const owner = method.owner ? ctx.classes.get(method.owner) : undefined;
+  return owner?.fields.get(receiver) ?? owner?.fields.get(receiver.replace(/^_/, "")) ?? null;
+}
+
+function isDatabaseReceiver(receiver: string | null, method: MethodInfo, ctx: AnalyzeContext): boolean {
+  if (!receiver) return false;
+  const type = receiverType(receiver, method, ctx);
+  if (type && DATABASE_TYPES.test(type)) return true;
+  const declaration = new RegExp(`(?:DbCommand|SqlCommand|DbConnection|IDbConnection|DbContext|Database)\\s+${escapeRe(receiver)}\\b`, "i");
+  return declaration.test(method.body);
+}
+
+function isTypedSqlCall(text: string, method: MethodInfo, ctx: AnalyzeContext): boolean {
+  const match = text.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:ExecuteAsync|Execute|QueryAsync|Query)\s*(?:<[^>]+>)?\s*\(/);
+  return Boolean(match && isDatabaseReceiver(match[1], method, ctx));
+}
+
+function sqlAssignment(text: string, method: MethodInfo, ctx: AnalyzeContext): { receiver: string; expression: string } | null {
+  const match = text.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*CommandText\s*=\s*([\s\S]+)$/);
+  if (!match || !isDatabaseReceiver(match[1], method, ctx)) return null;
+  return { receiver: match[1], expression: match[2] };
+}
+
+function sqlParameterBinding(method: MethodInfo, receiver: string, expression: string): boolean {
+  const placeholders = [...expression.matchAll(/@([A-Za-z_][A-Za-z0-9_]*)/g)].map((match) => match[1]);
+  if (placeholders.length === 0) return false;
+  const addPattern = new RegExp(`\\b${escapeRe(receiver)}\\s*\\.\\s*Parameters\\s*\\.\\s*Add(?:WithValue)?\\s*\\(`, "i");
+  if (!addPattern.test(method.body)) return false;
+  return placeholders.every((name) => {
+    const namePattern = new RegExp(`(?:ParameterName\\s*=\\s*["']@${escapeRe(name)}["']|ParameterName\\s*=\\s*nameof\\s*\\(\\s*${escapeRe(name)}\\s*\\))`, "i");
+    const valuePattern = new RegExp(`\\bValue\\s*=\\s*[^;\\n]*\\b${escapeRe(name)}\\b`, "i");
+    return namePattern.test(method.body) && valuePattern.test(method.body);
+  });
+}
+
+function sqlEvidence(text: string, method: MethodInfo, ctx: AnalyzeContext): boolean {
+  return /\b(?:SELECT|DELETE|UPDATE|INSERT|MERGE|WITH)\b/i.test(text)
+    || Boolean(sqlAssignment(text, method, ctx))
+    || /\b(?:FromSqlRaw|ExecuteSqlRaw(?:Async)?|SqlQueryRaw|SqlCommand)\b/.test(text)
+    || isTypedSqlCall(text, method, ctx);
+}
+
+function mergeTaint(...values: Array<Taint | null | undefined>): Taint | null {
+  const sources: DataflowStep[] = [];
+  for (const value of values) {
+    if (value) sources.push(...value.sources);
+  }
+  return sources.length > 0 ? { sources: dedupeSteps(sources) } : null;
+}
+
+interface ProcessInfoState {
+  variable: string | null;
+  fileNameExpr: string;
+  argumentsExpr: string;
+  argumentListExprs: string[];
+  executableTaint: Taint | null;
+  argumentsTaint: Taint | null;
+  argumentListTaint: Taint | null;
+  argumentsValueIds: string[];
+  argumentListValueIds: string[];
+  useShellExecute: boolean | null;
+  argumentList: boolean;
+  reported: boolean;
+  line: number;
+  creationEvidence: string;
+  depth: number;
+}
+
+interface ParsedProcessInfo {
+  variable: string | null;
+  fileNameExpr: string;
+  argumentsExpr: string;
+  argumentListAddExpr: string | null;
+  argumentListAddRangeExpr: string | null;
+  useShellExecute: boolean | null;
+}
+
+function splitTopLevel(raw: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  let current = "";
+  for (const ch of raw) {
+    if (quote) {
+      current += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ("([{<".includes(ch)) depth += 1;
+    if (")]}>".includes(ch)) depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      out.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim() || raw.trim()) out.push(current.trim());
+  return out;
+}
+
+function balancedContent(text: string, openIndex: number, open = "(", close = ")"): { raw: string; end: number } | null {
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === open) depth += 1;
+    else if (ch === close) {
+      depth -= 1;
+      if (depth === 0) return { raw: text.slice(openIndex + 1, i), end: i };
+    }
+  }
+  return null;
+}
+
+function parseProcessInfoStatement(text: string, targetTyped: boolean): ParsedProcessInfo | null {
+  const marker = text.search(/\bnew\s+ProcessStartInfo\b/);
+  const shortNew = targetTyped ? text.search(/\bnew\s*\(/) : -1;
+  if (marker < 0 && shortNew < 0) return null;
+  const newIndex = marker >= 0 ? marker : shortNew;
+  const variable = text.match(/\b(?:var|ProcessStartInfo)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*new\b/)?.[1] ?? null;
+  let cursor = newIndex + 3;
+  while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+  if (text.startsWith("ProcessStartInfo", cursor)) {
+    cursor += "ProcessStartInfo".length;
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+  }
+  let ctorArgs: string[] = [];
+  let initBody = "";
+  if (text[cursor] === "(") {
+    const extracted = balancedContent(text, cursor);
+    if (extracted) {
+      ctorArgs = splitTopLevel(extracted.raw);
+      cursor = extracted.end + 1;
+      while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+      if (text[cursor] === "{") {
+        const initExtracted = balancedContent(text, cursor, "{", "}");
+        if (initExtracted) initBody = initExtracted.raw;
+      }
+    }
+  } else if (text[cursor] === "{") {
+    const extracted = balancedContent(text, cursor, "{", "}");
+    if (extracted) initBody = extracted.raw;
+  }
+  const initEntries = initBody ? splitTopLevel(initBody) : [];
+  const initValue = (name: string): string => {
+    for (const entry of initEntries) {
+      const match = entry.match(new RegExp(`^${name}\\s*=\\s*([\\s\\S]+)$`));
+      if (match) return match[1].trim();
+    }
+    return "";
+  };
+  const useMatch = `${initBody}\n${text}`.match(/\bUseShellExecute\s*=\s*(true|false)\b/);
+  const argumentAdd = text.match(/\bArgumentList\s*\.\s*Add\s*\(/);
+  let argumentListAddExpr: string | null = null;
+  if (argumentAdd && argumentAdd.index !== undefined) {
+    const open = text.indexOf("(", argumentAdd.index);
+    const extracted = balancedContent(text, open);
+    if (extracted) argumentListAddExpr = extracted.raw.trim();
+  }
+  const addRange = text.match(/\bArgumentList\s*\.\s*AddRange\s*\(/);
+  let argumentListAddRangeExpr: string | null = null;
+  if (addRange && addRange.index !== undefined) {
+    const open = text.indexOf("(", addRange.index);
+    const extracted = balancedContent(text, open);
+    if (extracted) argumentListAddRangeExpr = extracted.raw.trim();
+  }
+  return {
+    variable,
+    fileNameExpr: (ctorArgs[0] ?? initValue("FileName")).trim(),
+    argumentsExpr: (ctorArgs.slice(1).join(", ") || initValue("Arguments")).trim(),
+    argumentListAddExpr,
+    argumentListAddRangeExpr,
+    useShellExecute: useMatch ? useMatch[1] === "true" : null,
+  };
+}
+
+function containsShellExecutable(expr: string): boolean {
+  return /(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|bash|\/bin\/sh|\bsh\b|\/bin\/zsh|\bzsh\b)/i.test(expr);
+}
+
+function containsShellFlag(expr: string): boolean {
+  return /(?:^|[\s"'])(?:\/c|-c)(?:[\s"']|$)/i.test(expr);
+}
+
+function hasDirectoryBoundary(expr: string): boolean {
+  return /DirectorySeparatorChar|AltDirectorySeparatorChar/.test(expr) || /["'][\\/]["']/.test(expr) || /["'][\\/]/.test(expr);
+}
+
 function sourceForParam(method: MethodInfo, param: Param, line: number, evidence: string): DataflowStep {
   return { kind: "source", file: method.file, line, method: method.name, evidence: evidence.slice(0, 240) };
 }
@@ -345,9 +589,15 @@ function hasPathGuard(body: string): DataflowStep | null {
   const getFull = /Path\.GetFullPath\s*\(/.test(body);
   const startsWith = /\.StartsWith\s*\(/.test(body);
   const getFileName = /Path\.GetFileName\s*\(/.test(body);
-  if ((getFull && startsWith) || (getFileName && startsWith)) {
+  const relativeContainment = /Path\.GetRelativePath\s*\(/.test(body)
+    && /Path\.IsPathRooted\s*\(/.test(body)
+    && /(?:relative|relativePath)\s*==\s*["']\.\.["']|(?:relative|relativePath)\.StartsWith\s*\(\s*["']\.\.["']/.test(body);
+  const boundaryPrefix = /\+\s*Path\.DirectorySeparatorChar|\+\s*["'][\\/]["']/.test(body);
+  if (relativeContainment || (getFull && startsWith && boundaryPrefix) || (getFileName && startsWith)) {
     const lineOffset = body.split(/\r?\n/).findIndex((line) => /StartsWith\s*\(/.test(line));
-    return { kind: "guard", file: "", line: lineOffset >= 0 ? lineOffset + 1 : 1, method: "", evidence: "Path.GetFullPath/GetFileName combined with a StartsWith prefix check" };
+    return { kind: "guard", file: "", line: lineOffset >= 0 ? lineOffset + 1 : 1, method: "", evidence: relativeContainment
+      ? "canonical full path plus relative path boundary containment check"
+      : "Path.GetFullPath/GetFileName combined with a directory-boundary check" };
   }
   return null;
 }
@@ -387,36 +637,22 @@ function analyzeMethod(
   const nextStack = [...callStack, key];
   const taint = new Map<string, Taint>();
   for (const [name, value] of initialTaint) taint.set(name, value);
-  // Add parameter sources for endpoint methods.
-  if (method.controllerLike || method.attrs.some((attr) => /Http(Get|Post|Put|Delete|Patch)|Route/i.test(attr))) {
+  // Add sources for controller actions and explicitly recognized public external boundaries.
+  // Public visibility alone is not enough: the method must also contain a modeled
+  // security-relevant sink, keeping ordinary internal/public utilities untainted.
+  const externalBoundary = isStandaloneExternalBoundary(method);
+  if (method.controllerLike || method.attrs.some((attr) => /Http(Get|Post|Put|Delete|Patch)|Route/i.test(attr)) || externalBoundary) {
     for (const param of method.params) {
-      if (!param.source || taint.has(param.name)) continue;
+      if ((!param.source && !ARCHIVE_PARAM.test(param.type)) || taint.has(param.name)) continue;
       const attrs = method.attrs.find((attr) => attr.includes(param.name)) ?? "";
-      const step = sourceForParam(method, param, method.line, `${method.name} parameter ${param.name}: ${param.type}${param.binding ? ` [${param.binding}]` : attrs ? ` [${attrs}]` : ""}`);
+      const boundary = externalBoundary && !method.controllerLike ? " [inferred public external boundary]" : "";
+      const step = sourceForParam(method, param, method.line, `${method.name} parameter ${param.name}: ${param.type}${param.binding ? ` [${param.binding}]` : attrs ? ` [${attrs}]` : ""}${boundary}`);
       taint.set(param.name, { sources: [...inheritedSteps, step] });
       // Fields of an object parameter are also reachable; register a prefix map.
       taint.set(`${param.name}.`, { sources: [...inheritedSteps, step] });
     }
   }
   const guardsHere: DataflowStep[] = [...guardsFromCaller];
-  const pathGuard = hasPathGuard(method.body);
-  if (pathGuard) {
-    const guard = { ...pathGuard, file: method.file, method: method.name, line: method.bodyStartLine + Math.max(0, pathGuard.line - 1) };
-    guardsHere.push(guard);
-    ctx.guardsRecorded += 1;
-  }
-  const urlGuard = hasUrlGuard(method.body);
-  if (urlGuard) {
-    const guard = { ...urlGuard, file: method.file, method: method.name, line: method.bodyStartLine + Math.max(0, urlGuard.line - 1) };
-    guardsHere.push(guard);
-    ctx.guardsRecorded += 1;
-  }
-  const shellGuard = hasShellGuard(method.body);
-  if (shellGuard) {
-    const guard = { ...shellGuard, file: method.file, method: method.name, line: method.bodyStartLine };
-    guardsHere.push(guard);
-    ctx.guardsRecorded += 1;
-  }
   const tenantGuard = /\bTenantId\s*==|\bOwnerId\s*==|FindFirstValue\s*\(|Membership\.Validate|IsMemberOf|HasQueryFilter/.test(method.body)
     ? { kind: "guard" as const, file: method.file, line: method.line, method: method.name, evidence: "tenant/ownership predicate or identity claim lookup in method body" }
     : null;
@@ -425,9 +661,210 @@ function analyzeMethod(
     ctx.guardsRecorded += 1;
   }
   const safeVars = new Set<string>();
+  const processInfos = new Map<string, ProcessInfoState>();
+  const pendingProcesses: ProcessInfoState[] = [];
   let returnTaint: Taint | null = null;
 
   let currentLine = method.line;
+  let valueIdCounter = 0;
+  const valueIds = new Map<string, string>();
+  const ensureValueId = (name: string): string => {
+    let id = valueIds.get(name);
+    if (!id) {
+      id = `v${++valueIdCounter}`;
+      valueIds.set(name, id);
+    }
+    return id;
+  };
+  const newValueId = (name: string): string => {
+    const id = `v${++valueIdCounter}`;
+    valueIds.set(name, id);
+    return id;
+  };
+  const relativePathParents = new Map<string, string>();
+  const pathGuards: Array<{ ids: Set<string>; depth: number; line: number; evidence: string }> = [];
+  const urlGuards: Array<{ ids: Set<string>; depth: number; line: number; evidence: string }> = [];
+  const httpDestinations = new Map<string, string>();
+  const validatedProcessArgs: Array<{ id: string; depth: number }> = [];
+  const taintedValueIdsIn = (expr: string): string[] => {
+    const ids = new Set<string>();
+    for (const [name, value] of taint) {
+      if (name.endsWith(".")) {
+        const base = name.slice(0, -1);
+        if (new RegExp(`\\b${escapeRe(base)}\\.[A-Za-z_][A-Za-z0-9_]*`).test(expr)) ids.add(ensureValueId(base));
+        continue;
+      }
+      if (containsIdentifier(expr, name) && !safeVars.has(name)) ids.add(ensureValueId(name));
+    }
+    return [...ids];
+  };
+  const valueIdsInExpr = (expr: string): Set<string> => {
+    const ids = new Set<string>();
+    for (const match of expr.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) {
+      const id = valueIds.get(match[0]);
+      if (id) ids.add(id);
+    }
+    return ids;
+  };
+  const destinationIdFromExpr = (expr: string): string | null => {
+    const trimmed = expr.trim();
+    const direct = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)$/)?.[1];
+    if (direct) return ensureValueId(direct);
+    const uriArg = trimmed.match(/\bnew\s+Uri\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+    if (uriArg) return ensureValueId(uriArg);
+    return null;
+  };
+  const guardHasAbort = (text: string): boolean => /^\s*if\b/.test(text) && /\b(?:throw|return|continue|break)\b/.test(text);
+
+  const emitFinding = (
+    atLine: number,
+    atEvidence: string,
+    ruleId: string,
+    cwe: string[],
+    severity: DataflowFinding["severity"],
+    title: string,
+    description: string,
+    t: Taint,
+    guardList: DataflowStep[],
+  ) => {
+    ctx.sinkCount += 1;
+    const sinkStep: DataflowStep = { kind: "sink", file: method.file, line: atLine, method: method.name, evidence: atEvidence };
+    const path = dedupeSteps([...t.sources, ...inheritedSteps.filter((step) => step.kind === "call"), sinkStep]);
+    const matchingHere = guardsHere.filter((guard) => {
+      const evidence = guard.evidence.toLowerCase();
+      if (ruleId.includes("sql-injection")) return /parameterized|sql/.test(evidence);
+      if (ruleId.includes("ssrf")) return /allowlist|approved uri/.test(evidence);
+      if (ruleId.includes("command-injection")) return /arguments|useshelle|xecute\s*=\s*false|argumentlist|shell/i.test(evidence);
+      if (ruleId.includes("path-traversal") || ruleId.includes("file-upload")) return /getfilename|startswith|prefix|relative path|containment/.test(evidence);
+      if (ruleId.includes("xss")) return /encod/.test(evidence);
+      return false;
+    });
+    const guards = dedupeSteps([...matchingHere, ...guardList]);
+    const explicitAuthorization = method.attrs.some((attr) => /Authorize|RequireAuthorization/i.test(attr)) || Boolean(method.owner && ctx.classes.get(method.owner)?.attrs.some((attr) => /Authorize/i.test(attr)));
+    const anonymous = method.attrs.some((attr) => /AllowAnonymous/i.test(attr)) || Boolean(method.owner && ctx.classes.get(method.owner)?.attrs.some((attr) => /AllowAnonymous/i.test(attr)));
+    let status: DataflowStatus = guards.length > 0 ? "not-exploitable" : depth > 0 ? "strong-evidence" : "potential";
+    if (guards.length === 0 && method.controllerLike && anonymous) status = "confirmed";
+    if (guards.length === 0 && method.controllerLike && explicitAuthorization && exactUserIdSink(path)) status = "strong-evidence";
+    if (status === "not-exploitable") {
+      ctx.assessments.push({
+        file: method.file, line: atLine, method: method.name, category: ruleId,
+        status, reason: `guard present: ${guards.map((g) => g.evidence).join("; ").slice(0, 240)}`, guards,
+      });
+      return;
+    }
+    ctx.findings.push({
+      ruleId, cwe, severity, status,
+      confidence: status === "confirmed" ? "high" : status === "strong-evidence" ? "high" : "medium",
+      title, description,
+      file: method.file, line: atLine, sinkLine: atLine, endpoint: endpointId,
+      path, guards, sanitizers: guards.filter((g) => g.kind === "sanitizer"),
+      evidence: atEvidence,
+      limitations: [
+        "Source-text interprocedural analysis; no compiler type resolution or runtime proof.",
+        guards.length === 0 ? "No effective guard was recognised on the traced path; a guard in unindexed/dynamic code may exist." : "Guard presence is source evidence only.",
+      ],
+    });
+  };
+
+  const processArgumentTaint = (state: ProcessInfoState): Taint | null => {
+    const merged = mergeTaint(state.argumentsTaint, state.argumentListTaint);
+    return merged;
+  };
+  const processArgIds = (state: ProcessInfoState): string[] => [...state.argumentsValueIds, ...state.argumentListValueIds];
+  const allProcessArgsValidated = (state: ProcessInfoState): boolean => {
+    const ids = processArgIds(state);
+    return ids.length > 0 && ids.every((id) => validatedProcessArgs.some((item) => item.id === id && item.depth <= state.depth));
+  };
+  const evaluateProcessState = (state: ProcessInfoState): { kind: "finding" | "safe" | "unresolved" | "clean"; reason: string; taint: Taint | null } => {
+    const argTaint = processArgumentTaint(state);
+    const execTaint = state.executableTaint;
+    const shellExec = containsShellExecutable(state.fileNameExpr);
+    const allArgsText = `${state.argumentsExpr} ${state.argumentListExprs.join(" ")}`;
+    const shellFlag = containsShellFlag(allArgsText);
+    if (execTaint) {
+      return {
+        kind: "finding",
+        reason: "request-controlled executable reaches ProcessStartInfo",
+        taint: mergeTaint(execTaint, argTaint) ?? execTaint,
+      };
+    }
+    if (!argTaint) return { kind: "clean", reason: "no request-derived process value", taint: null };
+    if (shellExec && (shellFlag || argTaint)) {
+      return {
+        kind: "finding",
+        reason: "request-derived value reaches a shell executable with shell-style arguments",
+        taint: argTaint,
+      };
+    }
+    if (state.useShellExecute === true) {
+      return {
+        kind: "finding",
+        reason: "UseShellExecute=true routes request-derived process arguments through the operating-system shell",
+        taint: argTaint,
+      };
+    }
+    if (allProcessArgsValidated(state)) {
+      return {
+        kind: "safe",
+        reason: "fixed executable with validated argument values",
+        taint: argTaint,
+      };
+    }
+    if (state.useShellExecute === false && state.argumentList && !shellExec) {
+      return {
+        kind: "safe",
+        reason: "fixed executable with separate ArgumentList arguments and UseShellExecute=false (shell metacharacter separation; executable is not request-controlled)",
+        taint: argTaint,
+      };
+    }
+    return {
+      kind: "unresolved",
+      reason: "fixed executable receives request-derived arguments without proven separate-argument safety or value validation",
+      taint: argTaint,
+    };
+  };
+  const emitProcessResult = (state: ProcessInfoState, atLine: number, atEvidence: string): void => {
+    const verdict = evaluateProcessState(state);
+    if (verdict.kind === "finding" && verdict.taint) {
+      emitFinding(
+        atLine, atEvidence,
+        "sec-dataflow-dotnet-command-injection", ["CWE-78"], "critical",
+        "Request-controlled value reaches process execution with a shell/interpolated or untrusted executable",
+        `A request-derived value reaches ProcessStartInfo/process execution in ${method.owner ?? "method"}.${method.name}: ${verdict.reason}.`,
+        verdict.taint, [],
+      );
+    } else if (verdict.kind === "safe") {
+      const guard: DataflowStep = {
+        kind: "sanitizer", file: method.file, line: atLine, method: method.name,
+        evidence: `typed ProcessStartInfo guard: ${verdict.reason}`,
+      };
+      ctx.guardsRecorded += 1;
+      ctx.assessments.push({
+        file: method.file, line: atLine, method: method.name, endpoint: endpointId,
+        category: "command-injection", status: "not-exploitable", reason: guard.evidence, guards: [guard],
+      });
+    } else if (verdict.kind === "unresolved") {
+      ctx.assessments.push({
+        file: method.file, line: atLine, method: method.name, endpoint: endpointId,
+        category: "command-injection", status: "needs-manual-verification", reason: verdict.reason, guards: [],
+      });
+    }
+    state.reported = true;
+  };
+
+  const activeGuard = (
+    guards: Array<{ ids: Set<string>; depth: number; line: number; evidence: string }>,
+    ids: Set<string>,
+    sinkDepth: number,
+  ): { ids: Set<string>; depth: number; line: number; evidence: string } | null => {
+    for (let i = guards.length - 1; i >= 0; i -= 1) {
+      const guard = guards[i];
+      if (guard.depth > sinkDepth) continue;
+      for (const id of ids) if (guard.ids.has(id)) return guard;
+    }
+    return null;
+  };
+
   const taintedIn = (expr: string): Taint | null => {
     let merged: DataflowStep[] | null = null;
     if (/\bRequest\s*\.\s*(?:Query|Form|RouteValues|Headers|Cookies|Body)\b|\bHttpContext\s*\.\s*Request\b|\bIFormFile\b/.test(expr)) {
@@ -451,29 +888,209 @@ function analyzeMethod(
   for (const stmt of statements(method.body)) {
     const absoluteLine = method.bodyStartLine + stmt.line - 1;
     currentLine = absoluteLine;
-    const text = stmt.text;
-    const lineEvidence = text.slice(0, 240);
-    // Sanitizing/allowlist assignments.
-    const assignment = text.match(/(?:^|[;{}])\s*(?:var|string|int|long|bool|Guid|[A-Z][A-Za-z0-9_<>?]*)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
+    const text = stmt.text.replace(/;\s*$/, "");
+    const lineEvidence = stmt.text.slice(0, 240);
+
+    // Uri.TryCreate normalization/out variable and sequential validation state.
+    const tryCreateIndex = text.search(/\bUri\.TryCreate\s*\(/);
+    if (tryCreateIndex >= 0) {
+      const open = text.indexOf("(", tryCreateIndex);
+      const extracted = balancedContent(text, open);
+      if (extracted) {
+        const args = splitTopLevel(extracted.raw);
+        const outVar = extracted.raw.match(/\bout\s+(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+        if (outVar) {
+          newValueId(outVar);
+          const sourceTaint = taintedIn(args[0] ?? "");
+          if (sourceTaint) {
+            taint.set(outVar, {
+              sources: [...sourceTaint.sources, { kind: "propagation", file: method.file, line: absoluteLine, method: method.name, evidence: `Uri.TryCreate normalizes ${outVar}: ${lineEvidence}` }],
+            });
+          } else {
+            taint.delete(outVar);
+          }
+        }
+      }
+    }
+
+    if (guardHasAbort(text)) {
+      const firstBrace = text.indexOf("{");
+      const conditionText = firstBrace >= 0 ? text.slice(0, firstBrace) : text;
+      // Value validation guards (for ProcessStartInfo arguments).
+      if (conditionText.includes("!")) {
+        const validatedVars = new Set<string>();
+        for (const match of conditionText.matchAll(/\bTryParse\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b/g)) validatedVars.add(match[1]);
+        for (const match of conditionText.matchAll(/\bRegex\.IsMatch\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b/g)) validatedVars.add(match[1]);
+        for (const match of conditionText.matchAll(/\.Contains\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*\.)/g)) validatedVars.add(match[1]);
+        for (const match of conditionText.matchAll(/\.TryGetValue\s*\([^)]*out\s+(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)/g)) validatedVars.add(match[1]);
+        for (const name of validatedVars) validatedProcessArgs.push({ id: ensureValueId(name), depth: stmt.depth });
+      }
+
+      // Pre-sink path containment guards tied to the validated path value.
+      const relativeCheck = conditionText.match(/Path\.IsPathRooted\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/);
+      if (relativeCheck) {
+        const relName = relativeCheck[1];
+        const relId = ensureValueId(relName);
+        const parentId = relativePathParents.get(relId);
+        const rejectsParent = new RegExp(`\\b${escapeRe(relName)}\\s*==\\s*["']\\.\\.["']`).test(conditionText)
+          || new RegExp(`\\b${escapeRe(relName)}\\.StartsWith\\s*\\(\\s*["']\\.\\.["']`).test(conditionText);
+        if (parentId && rejectsParent) {
+          pathGuards.push({ ids: new Set([parentId]), depth: stmt.depth, line: absoluteLine, evidence: "pre-sink canonical relative-path containment check on the validated path" });
+          ctx.guardsRecorded += 1;
+        }
+      }
+      for (const match of conditionText.matchAll(/!\s*(?:\(\s*)?([A-Za-z_][A-Za-z0-9_]*)\.StartsWith\s*\(([^)]*)\)/g)) {
+        if (hasDirectoryBoundary(match[2])) {
+          pathGuards.push({ ids: new Set([ensureValueId(match[1])]), depth: stmt.depth, line: absoluteLine, evidence: "pre-sink canonical directory-boundary containment check on the validated path" });
+          ctx.guardsRecorded += 1;
+        }
+      }
+
+      // Pre-request SSRF destination guards tied to the actual destination value.
+      const urlGuardIds = new Set<string>();
+      for (const match of conditionText.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\.Contains\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\.Host\s*\)/g)) {
+        if (/allowed|allowlist|approved|whitelist|permit|safe/i.test(match[1])) urlGuardIds.add(ensureValueId(match[2]));
+      }
+      for (const match of conditionText.matchAll(/\bIsAllowed(?:Host|Url|Uri)?\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)/g)) {
+        urlGuardIds.add(ensureValueId(match[1]));
+      }
+      const allowDict = conditionText.match(/\b_?(?:allowed|allowlist|approved|whitelist)[A-Za-z0-9_]*\s*\.\s*TryGetValue\s*\([^)]*out\s+(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)/i);
+      if (allowDict) urlGuardIds.add(ensureValueId(allowDict[1]));
+      if (urlGuardIds.size > 0) {
+        urlGuards.push({ ids: urlGuardIds, depth: stmt.depth, line: absoluteLine, evidence: "pre-request allowlist validation of the outbound destination" });
+        ctx.guardsRecorded += 1;
+      }
+    }
+
+    // Sanitizing/allowlist assignments. Trust belongs to the current value:
+    // every assignment clears the target's previous trust and taint first.
+    const assignment = text.match(/(?:^|[;{}])\s*(?:var|string|int|long|bool|Guid|[A-Z][A-Za-z0-9_<>?]*)?\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*=\s*(.+)$/);
     if (assignment && !/\b(?:if|for|foreach|while|return|using)\b\s*\(?/.test(assignment[1])) {
       const target = assignment[1];
       const expr = assignment[2];
-      if (/^(?:Path\.GetFileName|Path\.GetFullPath|Path\.GetRandomFileName|Guid\.NewGuid|HtmlEncoder|UrlEncoder|WebUtility\.HtmlEncode)/.test(expr.trim())) {
+      const exprTrim = expr.trim();
+      const directIdent = exprTrim.match(/^([A-Za-z_][A-Za-z0-9_]*)$/)?.[1] ?? null;
+      const sourceSafe = directIdent ? safeVars.has(directIdent) : false;
+      const exprTaint = taintedIn(exprTrim);
+      const oldTargetId = valueIds.get(target);
+      if (!target.includes(".")) {
+        const nextId = directIdent ? ensureValueId(directIdent) : `v${++valueIdCounter}`;
+        valueIds.set(target, nextId);
+        if (oldTargetId && oldTargetId !== nextId) relativePathParents.delete(oldTargetId);
+      }
+      httpDestinations.delete(target);
+      safeVars.delete(target);
+      taint.delete(target);
+      if (/^(?:Path\.GetFileName|Path\.GetRandomFileName|Guid\.NewGuid|HtmlEncoder|UrlEncoder|WebUtility\.HtmlEncode)/.test(exprTrim)) {
         safeVars.add(target);
-        taint.delete(target);
-      } else if (/\bTryGetValue\s*\([^)]*out\s+(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)/.test(text)) {
+      } else if (/\bTryGetValue\s*\([^)]*out\s+(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)/.test(text) && /:\s*["']/.test(text)) {
         const outVar = text.match(/out\s+(?:var\s+)?([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+        safeVars.add(target);
         if (outVar) {
           safeVars.add(outVar);
           taint.delete(outVar);
+          newValueId(outVar);
         }
-      } else {
-        const t = taintedIn(expr);
-        if (t) {
-          taint.set(target, { sources: [...t.sources, { kind: "propagation", file: method.file, line: absoluteLine, method: method.name, evidence: `assignment to ${target}: ${lineEvidence}` }] });
-        } else if (safeVars.has(expr.trim())) {
-          safeVars.add(target);
-          taint.delete(target);
+      } else if (sourceSafe) {
+        safeVars.add(target);
+      } else if (exprTaint) {
+        taint.set(target, { sources: [...exprTaint.sources, { kind: "propagation", file: method.file, line: absoluteLine, method: method.name, evidence: `assignment to ${target}: ${lineEvidence}` }] });
+      }
+      if (!target.includes(".") && /Path\.GetRelativePath\s*\(/.test(exprTrim)) {
+        const open = exprTrim.indexOf("(", exprTrim.indexOf("Path.GetRelativePath"));
+        const extracted = balancedContent(exprTrim, open);
+        if (extracted) {
+          const args = splitTopLevel(extracted.raw);
+          const pathArg = args[1] ?? "";
+          const pathIdent = pathArg.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)$/)?.[1] ?? pathArg.match(/\b([A-Za-z_][A-Za-z0-9_]*)\b/)?.[1];
+          const relId = valueIds.get(target);
+          if (pathIdent && relId) relativePathParents.set(relId, ensureValueId(pathIdent));
+        }
+      }
+      if (!target.includes(".") && /\bnew\s+HttpRequestMessage\s*\(/.test(exprTrim)) {
+        const open = exprTrim.indexOf("(", exprTrim.indexOf("HttpRequestMessage"));
+        const extracted = balancedContent(exprTrim, open);
+        if (extracted) {
+          const args = splitTopLevel(extracted.raw);
+          const destArg = args.length >= 2 ? args[args.length - 1] : "";
+          const destId = destinationIdFromExpr(destArg);
+          if (destId) httpDestinations.set(target, destId);
+        }
+      }
+    }
+    const propertyAssignment = text.match(/\b([A-Za-z_][A-Za-z0-9_]*)\.(RequestUri)\s*=\s*([\s\S]+)$/);
+    if (propertyAssignment) {
+      const requestVar = propertyAssignment[1];
+      const expr = propertyAssignment[3].trim();
+      const propertyTaint = taintedIn(expr);
+      if (propertyTaint) {
+        taint.set(requestVar, { sources: [...propertyTaint.sources, { kind: "propagation", file: method.file, line: absoluteLine, method: method.name, evidence: `${requestVar}.${propertyAssignment[2]} receives a tainted Uri` }] });
+      }
+      const destId = destinationIdFromExpr(expr);
+      if (destId) httpDestinations.set(requestVar, destId);
+      else httpDestinations.delete(requestVar);
+    }
+
+    // ProcessStartInfo configuration objects are tracked by object identity and
+    // reported only on actual Process.Start execution or at method end if never started.
+    let createdProcessState: ProcessInfoState | null = null;
+    const parsedProcess = parseProcessInfoStatement(text, /ProcessStartInfo/i.test(method.returnType));
+    if (parsedProcess) {
+      const execTaint = parsedProcess.fileNameExpr ? taintedIn(parsedProcess.fileNameExpr) : null;
+      const argsTaint = parsedProcess.argumentsExpr ? taintedIn(parsedProcess.argumentsExpr) : null;
+      const argListSource = `${parsedProcess.argumentListAddExpr ?? ""} ${parsedProcess.argumentListAddRangeExpr ?? ""}`.trim();
+      const argListTaint = argListSource ? taintedIn(argListSource) : null;
+      const state: ProcessInfoState = {
+        variable: parsedProcess.variable,
+        fileNameExpr: parsedProcess.fileNameExpr,
+        argumentsExpr: parsedProcess.argumentsExpr,
+        argumentListExprs: [parsedProcess.argumentListAddExpr, parsedProcess.argumentListAddRangeExpr].filter((item): item is string => Boolean(item)),
+        executableTaint: execTaint,
+        argumentsTaint: argsTaint,
+        argumentListTaint: argListTaint,
+        argumentsValueIds: argsTaint ? taintedValueIdsIn(parsedProcess.argumentsExpr) : [],
+        argumentListValueIds: argListTaint ? taintedValueIdsIn(argListSource) : [],
+        useShellExecute: parsedProcess.useShellExecute,
+        argumentList: Boolean(parsedProcess.argumentListAddExpr || parsedProcess.argumentListAddRangeExpr),
+        reported: false,
+        line: absoluteLine,
+        creationEvidence: lineEvidence,
+        depth: stmt.depth,
+      };
+      if (state.variable) processInfos.set(state.variable, state);
+      pendingProcesses.push(state);
+      createdProcessState = state;
+    }
+    const processProperty = text.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\.(FileName|Arguments|UseShellExecute)\s*=\s*([\s\S]+)$/);
+    if (processProperty) {
+      const state = processInfos.get(processProperty[1]);
+      if (state) {
+        const value = processProperty[3].trim();
+        if (processProperty[2] === "FileName") {
+          state.fileNameExpr = value;
+          state.executableTaint = taintedIn(value);
+        } else if (processProperty[2] === "Arguments") {
+          state.argumentsExpr = value;
+          state.argumentsTaint = taintedIn(value);
+          state.argumentsValueIds = state.argumentsTaint ? taintedValueIdsIn(value) : [];
+        } else {
+          state.useShellExecute = value === "true" ? true : value === "false" ? false : state.useShellExecute;
+        }
+      }
+    }
+    const argumentListAdd = text.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\.ArgumentList\s*\.\s*(Add|AddRange)\s*\(/);
+    if (argumentListAdd) {
+      const state = processInfos.get(argumentListAdd[1]);
+      if (state) {
+        const open = text.indexOf("(", argumentListAdd.index ?? 0);
+        const extracted = balancedContent(text, open);
+        const rawArg = extracted?.raw.trim() ?? "";
+        state.argumentList = true;
+        state.argumentListExprs.push(rawArg);
+        const itemTaint = taintedIn(rawArg);
+        if (itemTaint) {
+          state.argumentListTaint = mergeTaint(state.argumentListTaint, itemTaint);
+          state.argumentListValueIds.push(...taintedValueIdsIn(rawArg));
         }
       }
     }
@@ -484,129 +1101,145 @@ function analyzeMethod(
 
     // ── Sink checks ────────────────────────────────────────────────────────
     const report = (ruleId: string, cwe: string[], severity: DataflowFinding["severity"], title: string, description: string, t: Taint, guardList: DataflowStep[]) => {
-      ctx.sinkCount += 1;
-      const sinkStep: DataflowStep = { kind: "sink", file: method.file, line: absoluteLine, method: method.name, evidence: lineEvidence };
-      const path = dedupeSteps([...t.sources, ...inheritedSteps.filter((step) => step.kind === "call"), sinkStep]);
-      const matchingHere = guardsHere.filter((guard) => {
-        const text = guard.evidence.toLowerCase();
-        if (ruleId.includes("sql-injection")) return /parameterized|sql/.test(text);
-        if (ruleId.includes("ssrf")) return /allowlist|approved uri/.test(text);
-        if (ruleId.includes("command-injection")) return /arguments|useshelle|xecute\s*=\s*false|argumentlist|shell/i.test(text);
-        if (ruleId.includes("path-traversal") || ruleId.includes("file-upload")) return /getfilename|startswith|prefix/.test(text);
-        if (ruleId.includes("xss")) return /encod/.test(text);
-        return false;
-      });
-      const guards = dedupeSteps([...matchingHere, ...guardList]);
-      const explicitAuthorization = method.attrs.some((attr) => /Authorize|RequireAuthorization/i.test(attr)) || Boolean(method.owner && ctx.classes.get(method.owner)?.attrs.some((attr) => /Authorize/i.test(attr)));
-      const anonymous = method.attrs.some((attr) => /AllowAnonymous/i.test(attr)) || Boolean(method.owner && ctx.classes.get(method.owner)?.attrs.some((attr) => /AllowAnonymous/i.test(attr)));
-      let status: DataflowStatus = guards.length > 0 ? "not-exploitable" : depth > 0 ? "strong-evidence" : "potential";
-      if (guards.length === 0 && method.controllerLike && anonymous) status = "confirmed";
-      if (guards.length === 0 && method.controllerLike && explicitAuthorization && exactUserIdSink(path)) status = "strong-evidence";
-      if (status === "not-exploitable") {
-        ctx.assessments.push({
-          file: method.file, line: absoluteLine, method: method.name, category: ruleId,
-          status, reason: `guard present: ${guards.map((g) => g.evidence).join("; ").slice(0, 240)}`, guards,
-        });
-        return;
-      }
-      ctx.findings.push({
-        ruleId, cwe, severity, status,
-        confidence: status === "confirmed" ? "high" : status === "strong-evidence" ? "high" : "medium",
-        title, description,
-        file: method.file, line: absoluteLine, sinkLine: absoluteLine, endpoint: endpointId,
-        path, guards, sanitizers: guards.filter((g) => g.kind === "sanitizer"),
-        evidence: lineEvidence,
-        limitations: [
-          "Source-text interprocedural analysis; no compiler type resolution or runtime proof.",
-          guards.length === 0 ? "No effective guard was recognised on the traced path; a guard in unindexed/dynamic code may exist." : "Guard presence is source evidence only.",
-        ],
-      });
+      emitFinding(absoluteLine, lineEvidence, ruleId, cwe, severity, title, description, t, guardList);
     };
 
-    // SQL sinks.
-    const sqlCall = /\b(?:FromSqlRaw|ExecuteSqlRawAsync|ExecuteSqlRaw|SqlQueryRaw|SqlCommand|QueryAsync|Query|ExecuteAsync|Execute)\s*(?:<[^>]+>)?\s*\(|\.Database\.ExecuteSql/.test(text);
-    if (sqlCall && /(?:FromSqlRaw|ExecuteSqlRaw|SqlCommand|SqlQueryRaw|SELECT|DELETE|UPDATE|INSERT|\bQueryAsync|\bQuery<|\.Execute\b|ExecuteAsync)/i.test(text)) {
-      const t = taintedIn(text);
-      if (t) {
-        const parameterized = /FromSqlInterpolated|ExecuteSqlInterpolated|SqlParameter|Parameters\.AddWithValue|Parameters\.Add\s*\(/.test(text)
-          || (/@[A-Za-z_][A-Za-z0-9_]*/.test(text) && !/\$\s*"/.test(text) && !/\+\s*[A-Za-z_]/.test(text) && /new\s*\{|Parameters|AddWithValue/.test(text));
-        if (parameterized) {
-          const guard: DataflowStep = { kind: "sanitizer", file: method.file, line: absoluteLine, method: method.name, evidence: "parameterized SQL (@parameter / interpolated API / SqlParameter)" };
-          ctx.guardsRecorded += 1;
-          ctx.assessments.push({ file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId, category: "sql-injection", status: "not-exploitable", reason: guard.evidence, guards: [guard] });
-        } else if (/FromSqlInterpolated|ExecuteSqlInterpolated/.test(text)) {
-          // handled above
-        } else {
-          report(
-            "sec-dataflow-dotnet-sql-injection", ["CWE-89"], "critical",
-            "Request-controlled value reaches raw SQL construction",
-            `A request-derived value reaches a raw SQL sink in ${method.owner ?? "method"}.${method.name}. The traced path is listed with source and sink locations.`,
-            t, [],
-          );
-        }
+    // SQL sinks. Generic Execute/Query names are not sufficient: the receiver
+    // must be a known database object, or the operation must be an explicit SQL API.
+    const sqlAssignmentInfo = sqlAssignment(text, method, ctx);
+    const explicitSqlCall = /\b(?:FromSqlRaw|FromSqlInterpolated|ExecuteSqlRawAsync|ExecuteSqlRaw|ExecuteSqlInterpolatedAsync|ExecuteSqlInterpolated|SqlQueryRaw|SqlCommand)\s*(?:<[^>]+>)?\s*\(|\.Database\.ExecuteSql/.test(text);
+    const typedSqlCall = isTypedSqlCall(text, method, ctx);
+    if ((sqlAssignmentInfo || explicitSqlCall || typedSqlCall) && sqlEvidence(text, method, ctx)) {
+      const sqlText = sqlAssignmentInfo?.expression ?? text;
+      const sqlValueExpression = sqlText.replace(/@[A-Za-z_][A-Za-z0-9_]*/g, "");
+      const t = taintedIn(sqlValueExpression) ?? (sqlAssignmentInfo ? null : taintedIn(text));
+      const parameterized = Boolean(sqlAssignmentInfo && sqlParameterBinding(method, sqlAssignmentInfo.receiver, sqlText))
+        || /FromSqlInterpolated|ExecuteSqlInterpolated/.test(text)
+        || (typedSqlCall && /\bnew\s*\{/.test(text) && !/\$\s*"|\+\s*[A-Za-z_]/.test(text));
+      if (t && !parameterized) {
+        report(
+          "sec-dataflow-dotnet-sql-injection", ["CWE-89"], "critical",
+          "Request-controlled value reaches raw SQL construction",
+          `A request-derived value reaches a typed database SQL sink in ${method.owner ?? "method"}.${method.name}. The traced path is listed with source and sink locations.`,
+          t, [],
+        );
+      } else if (parameterized) {
+        const guard: DataflowStep = { kind: "sanitizer", file: method.file, line: absoluteLine, method: method.name, evidence: "typed SQL parameter binding or interpolated database API" };
+        ctx.guardsRecorded += 1;
+        ctx.assessments.push({ file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId, category: "sql-injection", status: "not-exploitable", reason: guard.evidence, guards: [guard] });
       }
     }
 
     const fallbackTaint = (): Taint | null => (taint.size > 0 ? { sources: [...taint.values()].flatMap((value) => value.sources).slice(0, 3) } : null);
-    // SSRF sinks.
-    if (/\b(?:GetStringAsync|GetAsync|PostAsync|PutAsync|DeleteAsync|SendAsync|GetByteArrayAsync)\s*\(|new\s+Uri\s*\(|DownloadString\s*\(/.test(text)) {
-      const t = taintedIn(text) ?? (guardsHere.some((g) => /allowlist/i.test(g.evidence)) || /\b(?:approvedUri|allowedUri|safeUri)\b/.test(text) ? fallbackTaint() : null);
-      if (t) {
-        const arg = text.slice(text.indexOf("("));
-        if (/\b(?:approvedUri|allowedUri|safeUri|whitelistedUri)\b/.test(arg)) {
-          const guard: DataflowStep = { kind: "guard", file: method.file, line: absoluteLine, method: method.name, evidence: "request target replaced by allowlist-approved Uri" };
-          ctx.guardsRecorded += 1;
-          ctx.assessments.push({ file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId, category: "ssrf", status: "not-exploitable", reason: guard.evidence, guards: [guard] });
-        } else if (guardsHere.some((g) => /allowlist/i.test(g.evidence))) {
-          ctx.assessments.push({ file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId, category: "ssrf", status: "not-exploitable", reason: "allowlist guard in method", guards: guardsHere });
+    // SSRF sinks. Uri and HttpRequestMessage assignments are propagation
+    // steps; only the outbound HTTP operation is a sink. A guard applies only
+    // when it was executed before the sink for the actual destination value.
+    const ssrfCall = text.match(/\b(GetStringAsync|GetAsync|PostAsync|PutAsync|DeleteAsync|SendAsync|GetByteArrayAsync|DownloadString)\s*\(/);
+    if (ssrfCall) {
+      const open = text.indexOf("(", ssrfCall.index);
+      const extracted = balancedContent(text, open);
+      const args = splitTopLevel(extracted?.raw ?? "");
+      let destinationIds = new Set<string>();
+      if (/^SendAsync$/i.test(ssrfCall[1])) {
+        const requestIdent = args[0]?.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)$/)?.[1];
+        if (requestIdent) {
+          const trackedDestination = httpDestinations.get(requestIdent);
+          destinationIds.add(trackedDestination ?? ensureValueId(requestIdent));
         } else {
-          report(
-            "sec-dataflow-dotnet-ssrf", ["CWE-918"], "high",
-            "Request-controlled URL reaches outbound HTTP client",
-            `A request-derived value controls the URL passed to an outbound HTTP call in ${method.owner ?? "method"}.${method.name} without an allowlist check.`,
-            t, [],
-          );
+          destinationIds = valueIdsInExpr(extracted?.raw ?? "");
         }
+      } else {
+        destinationIds = valueIdsInExpr(args[0] ?? "");
+      }
+      const matchedUrlGuard = activeGuard(urlGuards, destinationIds, stmt.depth);
+      const t = taintedIn(text) ?? (matchedUrlGuard ? fallbackTaint() : null);
+      if (matchedUrlGuard && (t || fallbackTaint())) {
+        const guard: DataflowStep = { kind: "guard", file: method.file, line: matchedUrlGuard.line, method: method.name, evidence: matchedUrlGuard.evidence };
+        ctx.assessments.push({
+          file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId,
+          category: "ssrf", status: "not-exploitable", reason: guard.evidence, guards: [guard],
+        });
+      } else if (t) {
+        report(
+          "sec-dataflow-dotnet-ssrf", ["CWE-918"], "high",
+          "Request-controlled URL reaches outbound HTTP client",
+          `A request-derived value controls the URL passed to an outbound HTTP call in ${method.owner ?? "method"}.${method.name} without a pre-request allowlist check on that destination.`,
+          t, [],
+        );
       }
     }
 
-    // Command injection.
-    if (/\bProcess\.Start\s*\(/.test(text)) {
-      const t = taintedIn(text) ?? (guardsHere.some((g) => g.kind === "sanitizer") ? fallbackTaint() : null);
-      if (t) {
-        const shellStyle = /\$"|\+\s*[A-Za-z_]|cmd(?:\.exe)?|powershell|sh\b|\/c\b/i.test(text);
-        if (shellStyle && !guardsHere.some((g) => g.kind === "sanitizer")) {
+    // Command injection. ProcessStartInfo construction is configuration of a
+    // typed process object; it is associated with Process.Start for one finding
+    // per actual vulnerable execution flow.
+    const processStartIndex = text.search(/\bProcess\.Start\s*\(/);
+    if (processStartIndex >= 0) {
+      const open = text.indexOf("(", processStartIndex);
+      const extracted = balancedContent(text, open);
+      const args = splitTopLevel(extracted?.raw ?? "");
+      const firstArg = args[0]?.trim() ?? "";
+      const firstIdent = firstArg.match(/^([A-Za-z_][A-Za-z0-9_]*)$/)?.[1];
+      const processState = firstIdent && processInfos.has(firstIdent)
+        ? processInfos.get(firstIdent) ?? null
+        : createdProcessState;
+      if (processState) {
+        emitProcessResult(processState, absoluteLine, lineEvidence);
+      } else {
+        const executableTaint = taintedIn(firstArg);
+        const argumentText = args.slice(1).join(", ");
+        const argumentTaint = argumentText ? taintedIn(argumentText) : null;
+        const shellExec = containsShellExecutable(firstArg) || containsShellExecutable(text);
+        const shellFlag = containsShellFlag(argumentText) || containsShellFlag(text);
+        if (executableTaint) {
+          report(
+            "sec-dataflow-dotnet-command-injection", ["CWE-78"], "critical",
+            "Request-controlled executable reaches process execution",
+            `A request-derived value controls the executable passed to Process.Start in ${method.owner ?? "method"}.${method.name}.`,
+            executableTaint, [],
+          );
+        } else if (argumentTaint && (shellExec || shellFlag)) {
           report(
             "sec-dataflow-dotnet-command-injection", ["CWE-78"], "critical",
             "Request-controlled value reaches process execution with a shell/interpolated argument",
             `A request-derived value reaches Process.Start with shell-style or interpolated arguments in ${method.owner ?? "method"}.${method.name}.`,
-            t, [],
+            argumentTaint, [],
           );
-        } else if (!shellStyle) {
-          const guard: DataflowStep = { kind: "sanitizer", file: method.file, line: absoluteLine, method: method.name, evidence: "Process.Start uses an argument object/list instead of a shell string" };
-          ctx.guardsRecorded += 1;
-          ctx.assessments.push({ file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId, category: "command-injection", status: "not-exploitable", reason: guard.evidence, guards: [guard] });
+        } else if (argumentTaint) {
+          ctx.assessments.push({
+            file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId,
+            category: "command-injection", status: "needs-manual-verification",
+            reason: "direct Process.Start argument string receives request-derived data without proven shell separation or validation",
+            guards: [],
+          });
         }
       }
     }
 
-    // Path traversal / unsafe file access.
-    if (/\b(?:File\.(?:ReadAllText|ReadAllBytes|ReadAllLines|WriteAllText|WriteAllBytes|Open|OpenRead|OpenWrite|Create|Delete)|PhysicalFile|FileStream|StreamReader|StreamWriter)\s*\(/.test(text)) {
-      const t = taintedIn(text) ?? (guardsHere.some((g) => /GetFileName|StartsWith/i.test(g.evidence)) ? fallbackTaint() : null);
+    // Path traversal / unsafe file access, including async and archive sinks.
+    if (/\b(?:File\.(?:ReadAllText|ReadAllBytes|ReadAllLines|WriteAllText|WriteAllBytes|ReadAllTextAsync|ReadAllBytesAsync|ReadAllLinesAsync|WriteAllTextAsync|WriteAllBytesAsync|Open|OpenRead|OpenWrite|Create|Delete)|(?:ZipFile|ZipArchiveEntry|[A-Za-z_][A-Za-z0-9_]*)\.ExtractToFile|PhysicalFile|FileStream|StreamReader|StreamWriter)\s*\(/.test(text)) {
+      const sinkIds = valueIdsInExpr(text);
+      const matchedPathGuard = activeGuard(pathGuards, sinkIds, stmt.depth);
+      const inlineFilenameGuard = /Path\.GetFileName\s*\(/.test(text);
+      const hasNameGuard = inlineFilenameGuard || Boolean(matchedPathGuard);
+      const t = taintedIn(text) ?? (hasNameGuard ? fallbackTaint() : null);
       if (t) {
-        const hasNameGuard = /Path\.GetFileName\s*\(/.test(text) || guardsHere.some((g) => /GetFileName|StartsWith/i.test(g.evidence));
         if (hasNameGuard) {
-          const guard: DataflowStep = { kind: "guard", file: method.file, line: absoluteLine, method: method.name, evidence: "Path.GetFileName or resolved prefix check present" };
+          const guard: DataflowStep = {
+            kind: "guard", file: method.file,
+            line: matchedPathGuard?.line ?? absoluteLine,
+            method: method.name,
+            evidence: matchedPathGuard?.evidence ?? "Path.GetFileName applied to the path passed to the filesystem sink",
+          };
           ctx.guardsRecorded += 1;
           ctx.assessments.push({ file: method.file, line: absoluteLine, method: method.name, endpoint: endpointId, category: "path-traversal", status: "not-exploitable", reason: guard.evidence, guards: [guard] });
-        } else if (!/File\.(?:ReadAllText|ReadAllBytes|WriteAllText|Open)/.test(text) || /Request|Query|Form|Route|FileName|file\b/i.test(text)) {
+        } else if (!/File\.(?:ReadAllText|ReadAllBytes|WriteAllText|ReadAllTextAsync|ReadAllBytesAsync|WriteAllTextAsync|Open)/.test(text) || /Request|Query|Form|Route|FileName|file\b|FullName|ExtractToFile/i.test(text)) {
           const isUpload = /\bIFormFile|file\.FileName|\.FileName\b/i.test(`${method.params.map((p) => p.type).join(" ")} ${text}`);
           report(
             isUpload ? "sec-dataflow-dotnet-file-upload-path" : "sec-dataflow-dotnet-path-traversal",
             isUpload ? ["CWE-22", "CWE-434"] : ["CWE-22"],
             "high",
             isUpload ? "Request-controlled upload filename reaches filesystem path" : "Request-controlled value reaches filesystem path",
-            `A request-derived value reaches a filesystem operation in ${method.owner ?? "method"}.${method.name} without a filename or prefix guard.`,
+            `A request-derived value reaches a filesystem operation in ${method.owner ?? "method"}.${method.name} without a proven pre-sink filename or containment guard on that path.`,
             t, [],
           );
         }
@@ -626,10 +1259,11 @@ function analyzeMethod(
       }
     }
 
-    // XSS / unsafe output.
-    if (/\bHtml\.Raw\s*\(|Response\.Write(?:Async)?\s*\(/.test(text)) {
+    // XSS / unsafe output. Content is a sink only when the response is HTML;
+    // ordinary JSON/plain-text Content calls are not HTML rendering.
+    if (/\bHtml\.Raw\s*\(|Response\.Write(?:Async)?\s*\(|\bnew\s+HtmlString\s*\(|\bMarkupString\b|\bContent\s*\([^)]*(?:text\/html|MediaTypeNames\.Text\.Html)/i.test(text)) {
       const t = taintedIn(text);
-      if (t && !hasEncodingGuard(text) && !guardsHere.some((g) => /encod/i.test(g.evidence))) {
+      if (t && !hasEncodingGuard(text)) {
         report(
           "sec-dataflow-dotnet-xss", ["CWE-79"], "high",
           "Request-controlled value reaches raw HTML output",
@@ -710,6 +1344,12 @@ function analyzeMethod(
         }
       }
     }
+  }
+  for (const state of pendingProcesses) {
+    if (state.reported) continue;
+    const verdict = evaluateProcessState(state);
+    if (verdict.kind === "clean") continue;
+    emitProcessResult(state, state.line, state.creationEvidence);
   }
   return { returnTaint };
 }
@@ -894,12 +1534,13 @@ export function analyzeDotnetDataflow(files: SourceFile[]): DataflowResult {
       }
     }
   }
-  const endpoints = methods.filter((method) => method.controllerLike);
+  const endpoints = methods.filter((method) => method.controllerLike || isStandaloneExternalBoundary(method));
   for (const method of endpoints) {
     analyzeEndpointAuthorization(method, classes, ctx);
-    // Only run full taint from actions with source parameters or explicit request reads.
+    // Only run full taint from actions with source parameters, explicit request
+    // reads, or the constrained public external-boundary policy.
     const hasRequestRead = /\b(?:Request\.|HttpContext\.|IFormFile|FromQuery|FromBody|FromRoute|FromForm|FromHeader)/.test(`${method.attrs.join(" ")} ${method.body} ${method.params.map((p) => p.type).join(" ")}`);
-    if (method.params.some((param) => param.source) || hasRequestRead) {
+    if (method.params.some((param) => param.source || ARCHIVE_PARAM.test(param.type)) || hasRequestRead || isStandaloneExternalBoundary(method)) {
       analyzeMethod(method, new Map(), ctx, 0, [], [], [], `${method.file}:${method.line}:${method.name}`);
     }
   }
@@ -920,7 +1561,7 @@ export function analyzeDotnetDataflow(files: SourceFile[]): DataflowResult {
     },
     limitations: [
       "Deterministic source-text taint analysis; no Roslyn semantic model, alias analysis or runtime execution.",
-      "Sources are request-bound parameters and explicit Request/HttpContext reads. Values loaded from databases, queues or external APIs require separate trust decisions and are not treated as sources here.",
+      "Sources are request-bound parameters, explicit Request/HttpContext reads, and public methods with a recognized security-relevant sink under the inferred external-boundary policy. Values loaded from databases, queues or external APIs require separate trust decisions and are not treated as sources here.",
       "Guards/sanitizers are recognised from concrete source patterns; absence of a recognised guard is not proof that no guard exists.",
       "Cross-file propagation follows fields and parameters whose types resolve to indexed classes; interfaces resolve to one implementing declaration.",
     ],
