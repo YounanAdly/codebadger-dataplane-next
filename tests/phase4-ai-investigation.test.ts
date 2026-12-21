@@ -371,7 +371,9 @@ test("Phase 4 AI analysis records per-batch context, provider usage, disposition
   try {
     const result = await runAiAnalysis({
       targetDir: target,
+      runId: "phase4-" + Date.now(),
       consent: true,
+      countInputTokens: async () => 5,
       transport,
       maxFilesPerBatch: 8,
       maxCharsPerBatch: 60_000,
@@ -458,7 +460,9 @@ test("Phase 4 failure handling records provider failures and malformed JSON with
     const failedCalls: string[] = [];
     const failed = await runAiAnalysis({
       targetDir: dir,
+      runId: "phase4-failed-" + Date.now(),
       consent: true,
+      countInputTokens: async () => 5,
       maxFilesPerBatch: 1,
       maxBatches: 10,
       transport: async (request) => {
@@ -484,7 +488,9 @@ test("Phase 4 failure handling records provider failures and malformed JSON with
     const malformedCalls: string[] = [];
     const malformed = await runAiAnalysis({
       targetDir: dir,
+      runId: "phase4-malformed-" + Date.now(),
       consent: true,
+      countInputTokens: async () => 5,
       maxFilesPerBatch: 1,
       maxBatches: 10,
       transport: async (request) => {
@@ -506,7 +512,9 @@ test("Phase 4 failure handling records provider failures and malformed JSON with
     const droppedCalls: string[] = [];
     const dropped = await runAiAnalysis({
       targetDir: dir,
+      runId: "phase4-dropped-" + Date.now(),
       consent: true,
+      countInputTokens: async () => 5,
       maxFilesPerBatch: 1,
       maxBatches: 10,
       transport: async (request) => {
@@ -838,7 +846,7 @@ test("Phase 4 deferred files and cycle-limited batches stay visible with explici
     const transport = async (request: AiTransportRequest) => request.stage === "architecture" ? archJson : emptyAiJson;
 
     // File budget: deferred files must appear in coverage, dispositions and context accounting.
-    const deferred = await runAiAnalysis({ targetDir: dir, consent: true, transport, maxFilesPerBatch: 1, maxTotalFiles: 1 });
+    const deferred = await runAiAnalysis({ targetDir: dir, runId: "phase4-deferred-" + Date.now(), consent: true, countInputTokens: async () => 5, transport, maxFilesPerBatch: 1, maxTotalFiles: 1 });
     assert.equal(deferred.status, "partial");
     assert.equal(deferred.coverage.analyzedFiles.length, 1);
     assert.equal(deferred.coverage.deferredFiles.length, 2);
@@ -854,7 +862,7 @@ test("Phase 4 deferred files and cycle-limited batches stay visible with explici
     assert.ok(eligible.every((entry) => entry.status !== "pending" && entry.reason !== "unaccounted-eligible-file"));
 
     // Cycle/batch budget: unfinished batches are pending with a reason, never silently omitted or marked completed.
-    const pending = await runAiAnalysis({ targetDir: dir, consent: true, transport, maxFilesPerBatch: 1, maxBatches: 1, maxCycles: 1 });
+    const pending = await runAiAnalysis({ targetDir: dir, runId: "phase4-pending-" + Date.now(), consent: true, countInputTokens: async () => 5, transport, maxFilesPerBatch: 1, maxBatches: 1, maxCycles: 1 });
     assert.equal(pending.status, "partial");
     assert.equal(pending.coverage.analyzedFiles.length, 1);
     assert.equal(pending.coverage.pendingFiles.length, 2);

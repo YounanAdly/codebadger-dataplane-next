@@ -22,6 +22,7 @@
  */
 import { resolveAiConfig, preflightAiRequest, providerConfigured, modelFor, type ResolvedAiConfig } from "./reviewer-core/ai-capabilities.ts";
 import { assessTransportResult, geminiCountTokens, sendProviderRequest } from "./reviewer-core/provider-transport.ts";
+import { acquireRpmSlot, configureRpm } from "./security-tools/gemini-rpm-limiter.ts";
 import { AiAttemptError } from "./reviewer-core/ai-errors.ts";
 import type { AiUsage } from "./reviewer-core/ai-store.ts";
 
@@ -34,7 +35,7 @@ export const CLI_AI_STAGE_TIMEOUT_MS = 180_000;
 
 const SUPPORTED_PROVIDERS = ["gemini", "openai", "anthropic", "azure-openai"] as const;
 
-export type CliAiStageType = "architecture" | "module" | "investigation";
+export type CliAiStageType = "architecture" | "module" | "investigation" | "reconciliation";
 
 export interface CliAiStageInput {
   stageId: string;
@@ -102,7 +103,7 @@ export function effectiveAiConfig(env: Record<string, string | undefined> = proc
   };
 }
 
-const STAGE_TYPES: readonly string[] = ["architecture", "module", "investigation"];
+const STAGE_TYPES: readonly string[] = ["architecture", "module", "investigation", "reconciliation"];
 const STAGE_ID = /^ai:[A-Za-z0-9._-]{1,80}$/;
 
 /** Validate an untrusted CLI stage payload. Returns a reason when invalid. */
@@ -186,6 +187,9 @@ export async function executeCliAiStage(
     throw new AiAttemptError({ errorClass: "configured_provider_unavailable", retryable: false, outcome: "config", detail: `configured provider ${effective.provider.slice(0, 40)} is not ready` });
   }
 
+  // Configure RPM limiter from env (0 disables).
+  try { configureRpm(Math.max(0, Math.floor(Number(process.env.GEMINI_RPM) || 0))); } catch { configureRpm(0); }
+
   // Provider and model come from THIS project deployment's configuration.
   const config: ResolvedAiConfig = resolveAiConfig(process.env);
   if (config.provider !== effective.provider) {
@@ -201,6 +205,7 @@ export async function executeCliAiStage(
     if (config.provider !== "gemini") {
       throw new AiAttemptError({ errorClass: "configured_provider_unavailable", retryable: false, outcome: "config", detail: "configured provider does not support exact token counting" });
     }
+    await acquireRpmSlot();
     const counted = await geminiCountTokens({ model: config.model, system: input.system, user: input.user, fetchImpl: options.fetchImpl });
     if (!Number.isInteger(counted.totalTokens) || counted.totalTokens < 0) {
       throw new AiAttemptError({ errorClass: "provider_error", retryable: false, outcome: "other", detail: "countTokens returned an invalid token count" });
@@ -216,6 +221,7 @@ export async function executeCliAiStage(
     };
   }
 
+  await acquireRpmSlot();
   const result = await sendProviderRequest({
     provider: config.provider,
     model: config.model,

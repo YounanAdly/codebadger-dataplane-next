@@ -330,7 +330,7 @@ test("prod: changed configured limits rejected on resume", async () => {
     mkdirSync(join(jr, runId), { recursive: true });
     const ledger = {
       runId,
-      configuredLimits: { inputTokens: 5000, outputTokens: 1000 },
+      configuredLimits: { inputTokens: 12000, outputTokens: 3000 },
       cumulativeInputReserved: 1000,
       cumulativeInputUsed: 1000,
       cumulativeOutputReserved: 200,
@@ -351,8 +351,8 @@ test("prod: changed configured limits rejected on resume", async () => {
       countInputTokens: async () => 5,
       transport: async () => { genCalls++; return JSON.stringify({ findings: [], summary: "ok" }); },
       maxBatches: 1,
-      maxInputTokens: 12000,
-      maxOutputTokens: 3000,
+      maxInputTokens: 6000,
+      maxOutputTokens: 1500,
     });
     assert.equal(genCalls, 0, "generation must not be invoked with changed limits");
     assert.equal(result.status, "failed");

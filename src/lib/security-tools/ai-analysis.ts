@@ -18,7 +18,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { DEFAULT_GEMINI_MODEL } from "../reviewer-core/gemini-model.ts";
@@ -27,6 +27,8 @@ import { buildFinding, toRelativePath } from "./normalize.ts";
 import type { NormalizedFinding } from "./types.ts";
 import type { StageRecord } from "./local-journal.ts";
 import { acquireRunLock, releaseRunLock } from "./run-lock.ts";
+import { acquireFileLock, releaseFileLock } from "./local-journal.ts";
+import { acquireRpmSlot, configureRpm } from "./gemini-rpm-limiter.ts";
 import {
   buildRepositoryContextIndex,
   estimateContextTokens,
@@ -203,6 +205,8 @@ export interface AiAnalysisOptions {
   maxInputTokens?: number;
   /** Cumulative output token budget for the entire run (default 3,000). */
   maxOutputTokens?: number;
+  /** Maximum requests per minute for Gemini API calls (0 = unlimited). */
+  maxRpm?: number;
   /** Function to count input tokens before generation. */
   countInputTokens?: (system: string, user: string) => Promise<number>;
   /** Treat remaining eligible files as explicitly deferred by the user. */
@@ -1014,8 +1018,16 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   // Restore budget from durable ledger if resuming
   const maxInputTokensVal = Math.max(1, Math.floor(options.maxInputTokens ?? 12_000));
   const maxOutputTokensVal = Math.max(1, Math.floor(options.maxOutputTokens ?? 3_000));
+  // Configure RPM limiter from env or option. Do not hardcode; respect project's actual limit.
+  const rpmFromEnv = process.env.GEMINI_RPM ? Number(process.env.GEMINI_RPM) : NaN;
+  const rpmFromOption = (options as any).maxRpm;
+  const rawRpm = Number.isFinite(rpmFromOption) ? rpmFromOption : (Number.isFinite(rpmFromEnv) ? rpmFromEnv : 0);
+  const effectiveRpm = Math.max(0, Math.floor(Number.isFinite(rawRpm) ? rawRpm : 0));
+  try { configureRpm(effectiveRpm); } catch { configureRpm(0); }
   let inputTokensUsedVal = 0;
   let outputTokensUsedVal = 0;
+  let stageInputEstimates: Map<string, number> = new Map();
+  let incompatibleEstimates = false;
   let inputBudgetExhaustedVal = false;
   let outputBudgetExhaustedVal = false;
   if (options.runId) {
@@ -1023,8 +1035,22 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     if (existsSync(ledgerPath)) {
       try {
         const existing = JSON.parse(readFileSync(ledgerPath, "utf8"));
-        if (existing.configuredLimits.inputTokens !== maxInputTokensVal || existing.configuredLimits.outputTokens !== maxOutputTokensVal) {
-          throw new Error("budget limit mismatch on resume");
+        // Allow monotonic increases. Reject decreases and malformed values.
+        if (!Number.isInteger(maxInputTokensVal) || maxInputTokensVal <= 0 || !Number.isInteger(maxOutputTokensVal) || maxOutputTokensVal <= 0) {
+          throw new Error("budget limit mismatch on resume: invalid limits");
+        }
+        if (maxInputTokensVal < (existing.configuredLimits.inputTokens ?? 0)) {
+          throw new Error("budget limit mismatch on resume: input decrease rejected");
+        }
+        if (maxOutputTokensVal < (existing.configuredLimits.outputTokens ?? 0)) {
+          throw new Error("budget limit mismatch on resume: output decrease rejected");
+        }
+        // Update configured limits if increased.
+        if (maxInputTokensVal > (existing.configuredLimits.inputTokens ?? 0)) {
+          existing.configuredLimits.inputTokens = maxInputTokensVal;
+        }
+        if (maxOutputTokensVal > (existing.configuredLimits.outputTokens ?? 0)) {
+          existing.configuredLimits.outputTokens = maxOutputTokensVal;
         }
         // Budget usage belongs to the entire Run ID. Restore the complete historical
         // ledger. Never filter by currently reused stages and never refund tokens that
@@ -1044,6 +1070,36 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         outputTokensUsedVal = Math.max(existing.cumulativeOutputUsed ?? 0, ledgerOutputUsed);
         inputBudgetExhaustedVal = inputTokensUsedVal >= maxInputTokensVal;
         outputBudgetExhaustedVal = outputTokensUsedVal >= maxOutputTokensVal;
+        const currentEstimateKey = createHash("sha256").update(`${model}|${maxInputTokensVal}|${maxOutputTokensVal}|${options.configHash ?? ""}`).digest("hex");
+        const ledgerKey = typeof existing.estimateCompatibilityKey === "string" ? existing.estimateCompatibilityKey : null;
+        const compatible = !ledgerKey || ledgerKey === currentEstimateKey;
+        if (!compatible) {
+          incompatibleEstimates = true;
+          stageInputEstimates = new Map();
+        } else {
+          if (!ledgerKey) {
+            existing.estimateCompatibilityKey = currentEstimateKey;
+            // Do not rewrite the ledger here; persistence happens through the locked restore path.
+          }
+          // Build per-stage input estimates from historical ledger entries.
+          // Use the max counted input across all cycles for each stage ID.
+          const estimates = new Map<string, number>();
+          for (const entry of entries) {
+            const sid = typeof entry.stageId === "string" ? entry.stageId : null;
+            const counted = typeof entry.countedInputTokens === "number" ? entry.countedInputTokens : 0;
+            if (sid && counted > 0) {
+              const prev = estimates.get(sid);
+              if (prev === undefined || counted > prev) estimates.set(sid, counted);
+            }
+          }
+          // Also map the old context follow-up ID to the new one for estimation.
+          const oldCtxId = "ai:ai-module-4:context";
+          const newCtxId = "ai:ai-module-4-context";
+          if (estimates.has(oldCtxId) && !estimates.has(newCtxId)) {
+            estimates.set(newCtxId, estimates.get(oldCtxId)!);
+          }
+          stageInputEstimates = estimates;
+        }
       } catch (err) {
         result.status = "failed";
         result.error = err instanceof Error ? err.message : String(err);
@@ -1063,11 +1119,38 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   let tokensReported = false;
   let budgetStopReason: string | null = null;
   let cycleLimitReached = false;
-  const checkBudget = (): string | null => {
+  const hasHistoricalEstimates = stageInputEstimates.size > 0;
+  const stageEstimate = (stageId: string): number | undefined => {
+    if (incompatibleEstimates) return -1;
+    // Look up the historical estimate for this stage ID.
+    const direct = stageInputEstimates.get(stageId);
+    if (direct !== undefined) return direct;
+    // Fail closed on resume when historical data exists but no estimate for this stage.
+    if (hasHistoricalEstimates) return -1; // sentinel: will cause checkBudget to reject
+    // Fresh run: no estimate available, allow dispatch (runTransport checks after counting).
+    return undefined;
+  };
+  const checkBudget = (estimatedInput?: number): string | null => {
     if (budgetStopReason) return budgetStopReason;
     if (requestCount >= maxRequests) budgetStopReason = "request-budget";
     else if (Date.now() - runStartedMs >= maxDurationMs) budgetStopReason = "time-budget";
     else if (tokensReported && tokensUsed >= maxTokens) budgetStopReason = "token-budget";
+    else if (estimatedInput !== undefined && estimatedInput !== null) {
+      if (estimatedInput < 0) {
+        // No safe estimate available on resume: fail closed.
+        budgetStopReason = "input-token-budget";
+        inputBudgetExhaustedVal = true;
+      } else {
+        // Projected usage check: do not dispatch if the stage cannot fit.
+        if (inputTokensUsedVal + estimatedInput > maxInputTokensVal) {
+          budgetStopReason = "input-token-budget";
+          inputBudgetExhaustedVal = true;
+        } else if (outputTokensUsedVal + 256 > maxOutputTokensVal) {
+          budgetStopReason = "output-token-budget";
+          outputBudgetExhaustedVal = true;
+        }
+      }
+    }
     return budgetStopReason;
   };
   let lastExecution: {
@@ -1087,6 +1170,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     if (!options.countInputTokens) {
       throw new Error("input token counting is unavailable; generation blocked (fail-closed)");
     }
+    // Acquire RPM slot for countTokens request.
+    await acquireRpmSlot();
     let countedInput: number;
     try {
       countedInput = await options.countInputTokens(request.system, request.user);
@@ -1107,22 +1192,42 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     }
     // Reserve input
     inputTokensUsedVal += countedInput;
-    const boundedMaxOutput = Math.min(remainingOutput, request.maxOutputTokens ?? 256);
+    // Reserve a safe output allowance based on the actual request's configured
+    // maximum output, capped at remaining output budget. This protects against
+    // responses containing thousands of tokens.
+    const requestedMaxOutput = request.maxOutputTokens ?? 256;
+    const boundedMaxOutput = Math.min(remainingOutput, requestedMaxOutput);
     // Reserve output conservatively before dispatch. An interrupted request keeps this reservation.
     outputTokensUsedVal += boundedMaxOutput;
     const boundedRequest: AiTransportRequest = {
       ...request,
       maxOutputTokens: boundedMaxOutput,
     };
+    // Acquire RPM slot for generateContent request.
+    await acquireRpmSlot();
     // Ledger persistence (reservation before dispatch)
     if (options.runId) {
+      mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
+      const lockPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.lock");
+      acquireFileLock(lockPath2);
       const ledgerPath = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
       let ledger: any = null;
       try {
         if (existsSync(ledgerPath)) {
           const existing = JSON.parse(readFileSync(ledgerPath, "utf8"));
-          if (existing.configuredLimits.inputTokens !== maxInputTokensVal || existing.configuredLimits.outputTokens !== maxOutputTokensVal) {
-            throw new Error("budget limit mismatch on resume");
+          // Allow monotonic increases.
+          if (maxInputTokensVal < (existing.configuredLimits.inputTokens ?? 0)) {
+            throw new Error("budget limit mismatch on resume: input decrease");
+          }
+          if (maxOutputTokensVal < (existing.configuredLimits.outputTokens ?? 0)) {
+            throw new Error("budget limit mismatch on resume: output decrease");
+          }
+          // Update limits if increased.
+          if (maxInputTokensVal > (existing.configuredLimits.inputTokens ?? 0)) {
+            existing.configuredLimits.inputTokens = maxInputTokensVal;
+          }
+          if (maxOutputTokensVal > (existing.configuredLimits.outputTokens ?? 0)) {
+            existing.configuredLimits.outputTokens = maxOutputTokensVal;
           }
           ledger = existing;
         } else {
@@ -1142,8 +1247,10 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         }
       } catch {
         ledger = null;
+        releaseFileLock(lockPath2);
       }
       if (!ledger) {
+        releaseFileLock(lockPath2);
         throw new Error("budget ledger unavailable; generation blocked (fail-closed)");
       }
       ledger.cumulativeInputReserved += countedInput;
@@ -1164,6 +1271,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       const tmpPath = ledgerPath + "." + process.pid + ".tmp";
       writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
       renameSync(tmpPath, ledgerPath);
+      releaseFileLock(lockPath2);
     }
     const answer = await transport(boundedRequest);
     if (typeof answer === "string") {
@@ -1172,6 +1280,10 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
       // Settle ledger for string responses (retain full reservation; no authoritative usage metadata)
       if (options.runId) {
+        mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
+        const lockPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.lock");
+        acquireFileLock(lockPath2);
+        try {
         const ledgerPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
         if (existsSync(ledgerPath2)) {
           const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
@@ -1186,6 +1298,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
           writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
           renameSync(tmpPath, ledgerPath2);
         }
+        } finally { releaseFileLock(lockPath2); }
       }
       return answer;
     }
@@ -1221,6 +1334,10 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
     // Settle ledger
     if (options.runId) {
+      mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
+      const lockPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.lock");
+      acquireFileLock(lockPath2);
+      try {
       const ledgerPath2 = join(resolveJournalRoot(options), options.runId, "budget-ledger.json");
       if (existsSync(ledgerPath2)) {
         const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
@@ -1235,6 +1352,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
         renameSync(tmpPath, ledgerPath2);
       }
+      } finally { releaseFileLock(lockPath2); }
     }
     return answer.text;
   };
@@ -1477,8 +1595,9 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   if (resumed.has("ai:architecture")) {
     result.architecture = options.resumedArchitecture ?? null;
     result.stages.push({ id: "ai:architecture", stage: "architecture", status: "completed", findings: 0, error: null, files: architectureFiles });
-  } else if (checkBudget()) {
+  } else if (checkBudget(stageEstimate("ai:architecture"))) {
     stopAll = true;
+    if (!result.error) result.error = (budgetStopReason ?? "input-token-budget") + " exhausted";
     result.stages.push({ id: "ai:architecture", stage: "architecture", status: "pending", findings: 0, error: null, files: architectureFiles });
     persistStage?.(makeStageRecord({ id: "ai:architecture", type: "architecture", status: "pending", files: architectureFiles, findings: [], startedAt: archStartedAt, completedAt: null, error: null, errorClass: null }));
   } else {
@@ -1553,12 +1672,28 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         }
         result.findings.push(finding);
         accepted += 1;
+        // Append-only cycle history (accepted).
+        if (options.runId) {
+          try {
+            const historyPath = join(resolveJournalRoot(options), options.runId, "cycle-history.jsonl");
+            mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
+            appendFileSync(historyPath, JSON.stringify({ cycle: currentCycle ?? null, timestamp: new Date().toISOString(), stageId, outcome: "accepted", file: finding.file, line: finding.line, title: finding.title }) + "\n", "utf8");
+          } catch { /* ignore */ }
+        }
       } else {
         result.droppedFindings.push({
           file: String(raw?.file ?? ""),
           line: Number(raw?.line ?? 0),
           reason: reason ?? "invalid",
         });
+        // Append-only cycle history (dropped).
+        if (options.runId) {
+          try {
+            const historyPath = join(resolveJournalRoot(options), options.runId, "cycle-history.jsonl");
+            mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
+            appendFileSync(historyPath, JSON.stringify({ cycle: currentCycle ?? null, timestamp: new Date().toISOString(), stageId, outcome: "dropped", file: String(raw?.file ?? ""), line: Number(raw?.line ?? 0), reason: reason ?? "invalid" }) + "\n", "utf8");
+          } catch { /* ignore */ }
+        }
       }
     }
     result.stages.push({ id: stageId, stage, status: "completed", findings: accepted, error: null, files });
@@ -1581,7 +1716,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       if (parsed) {
         const requested = Array.isArray(parsed.contextRequests) ? parsed.contextRequests : [];
         const allowed = requested.filter((item: any) => typeof item?.file === "string").slice(0, 4);
-        if (allowed.length > 0 && result.contextRetrievals.length < 32 && !stopAll && !checkBudget()) {
+        if (allowed.length > 0 && result.contextRetrievals.length < 32 && !stopAll && !checkBudget(stageEstimate(stageId))) {
           const blocks: string[] = [];
           for (const request of allowed) {
             const target = indexByPath.get(String(request.file));
@@ -1602,9 +1737,9 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
             });
             blocks.push(`// requested context: ${target.path} (around line ${center})\n${window.map((line, i) => `L${start + i + 1}: ${line.slice(0, 240)}`).join("\n")}`);
           }
-          if (blocks.length > 0 && !stopAll && !checkBudget()) {
+          if (blocks.length > 0 && !stopAll && !checkBudget(stageEstimate(`${stageId}-context`))) {
             const followUser = `${user}\n\nRequested repository context (bounded, redacted, read-only):\n${blocks.join("\n\n")}\n\nNow return the final JSON result for this stage.`;
-            text = await runTransport({ system: SYSTEM_PROMPT, user: followUser, stage, stageId: `${stageId}:context` });
+            text = await runTransport({ system: SYSTEM_PROMPT, user: followUser, stage, stageId: `${stageId}-context` });
             const followParsed = parseJsonObject(text);
             if (followParsed && firstParsed) {
               parsed = {
@@ -1667,8 +1802,9 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
         continue;
       }
-      if (!stopAll && checkBudget()) stopAll = true;
+      if (!stopAll && checkBudget(stageEstimate(stageId))) stopAll = true;
       if (stopAll || budgetStopReason) {
+        if (budgetStopReason && !result.error) result.error = budgetStopReason + " exhausted";
         result.stages.push({ id: stageId, stage: "module", status: "pending", findings: 0, error: null, files: batch.files });
         persistStage?.(makeStageRecord({ id: stageId, type: "module", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
         continue;
@@ -1686,8 +1822,9 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     const stageId = "ai:reconciliation";
     if (resumed.has(stageId)) {
       result.stages.push({ id: stageId, stage: "reconciliation", status: "completed", findings: 0, error: null, files: [] });
-    } else if (checkBudget()) {
+    } else if (checkBudget(stageEstimate("ai:reconciliation"))) {
       stopAll = true;
+      if (!result.error) result.error = (budgetStopReason ?? "input-token-budget") + " exhausted";
       result.stages.push({ id: stageId, stage: "reconciliation", status: "pending", findings: 0, error: null, files: [] });
       persistStage?.(makeStageRecord({ id: stageId, type: "reconciliation", status: "pending", files: [], findings: [], startedAt: null, completedAt: null, error: null, errorClass: null }));
     } else {
@@ -1812,8 +1949,9 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         const investigationContextFields = stageContextFields(batch, investigationRelatedPaths);
         if (resumed.has(stageId)) {
           result.stages.push({ id: stageId, stage: "investigation", status: "completed", findings: 0, error: null, files: batch.files });
-        } else if (checkBudget()) {
+        } else if (checkBudget(stageEstimate("ai:investigation"))) {
           stopAll = true;
+          if (!result.error) result.error = (budgetStopReason ?? "input-token-budget") + " exhausted";
           result.stages.push({ id: stageId, stage: "investigation", status: "pending", findings: 0, error: null, files: batch.files });
           persistStage?.(makeStageRecord({ id: stageId, type: "investigation", status: "pending", files: batch.files, findings: [], startedAt: null, completedAt: null, error: null, errorClass: null, batch, relatedPaths: investigationRelatedPaths }));
         } else {

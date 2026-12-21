@@ -155,7 +155,7 @@ test("AI analysis reconciles multiple batches and marks budget deferrals partial
       }
       return JSON.stringify({ findings: [] });
     };
-    const result = await runAiAnalysis({ targetDir: dir, consent: true, transport: transport as any, maxBatches: 3, maxCycles: 1, maxFilesPerBatch: 1 });
+    const result = await runAiAnalysis({ targetDir: dir, runId: "upgrade-" + Date.now(), consent: true, countInputTokens: async () => 5, transport: transport as any, maxBatches: 3, maxCycles: 1, maxFilesPerBatch: 1 });
     assert.ok(calls.includes("reconciliation"));
     assert.equal(result.coverage.plannedBatches, 5);
     assert.equal(result.coverage.analyzedFiles.length, 3);

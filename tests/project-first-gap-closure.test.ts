@@ -35,7 +35,10 @@ test("AI continuation processes all eligible files across bounded cycles without
     };
     const result = await runAiAnalysis({
       targetDir: dir,
+      runId: "cont-" + Date.now(),
       consent: true,
+      countInputTokens: async () => 5,
+      maxOutputTokens: 4096,
       transport: transport as any,
       maxFilesPerBatch: 2,
       maxBatches: 3,
@@ -82,7 +85,7 @@ test("AI continuation reports pending honestly unless the user explicitly defers
       return JSON.stringify({ findings: [], assessments: [] });
     };
     const partial = await runAiAnalysis({
-      targetDir: dir, consent: true, transport: (async (r: any) => baseTransport(r.stage)) as any,
+      targetDir: dir, runId: "partial-" + Date.now(), consent: true, countInputTokens: async () => 5, transport: (async (r: any) => baseTransport(r.stage)) as any,
       maxFilesPerBatch: 1, maxBatches: 2, maxCycles: 1,
     });
     assert.equal(partial.coverage.analyzedFiles.length, 2);
@@ -92,7 +95,7 @@ test("AI continuation reports pending honestly unless the user explicitly defers
     assert.equal(partial.budget.exhaustedBy, "cycle-budget");
 
     const deferred = await runAiAnalysis({
-      targetDir: dir, consent: true, transport: (async (r: any) => baseTransport(r.stage)) as any,
+      targetDir: dir, runId: "deferred-" + Date.now(), consent: true, countInputTokens: async () => 5, transport: (async (r: any) => baseTransport(r.stage)) as any,
       maxFilesPerBatch: 1, maxBatches: 2, maxCycles: 1, explicitDeferRemaining: true,
     });
     assert.equal(deferred.coverage.pendingFiles.length, 0);
@@ -101,7 +104,7 @@ test("AI continuation reports pending honestly unless the user explicitly defers
     assert.equal(deferred.status, "completed");
 
     const requestLimited = await runAiAnalysis({
-      targetDir: dir, consent: true, transport: (async (r: any) => baseTransport(r.stage)) as any,
+      targetDir: dir, runId: "req-" + Date.now(), consent: true, countInputTokens: async () => 5, transport: (async (r: any) => baseTransport(r.stage)) as any,
       maxFilesPerBatch: 1, maxRequests: 2,
     });
     assert.equal(requestLimited.budget.requestsUsed, 2);
@@ -111,7 +114,7 @@ test("AI continuation reports pending honestly unless the user explicitly defers
     assert.equal(requestLimited.status, "partial");
 
     const tokenLimited = await runAiAnalysis({
-      targetDir: dir, consent: true, maxTokens: 15, maxFilesPerBatch: 1,
+      targetDir: dir, runId: "tok-" + Date.now(), consent: true, countInputTokens: async () => 5, maxTokens: 15, maxFilesPerBatch: 1,
       transport: (async (r: any) => ({
         text: baseTransport(r.stage) ? JSON.stringify({ summary: "s", findings: [], assessments: [] }) : "{}",
         usage: { reported: true, promptTokens: 5, outputTokens: 5, totalTokens: 10 },

@@ -14,9 +14,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, openSync, closeSync, constants, unlinkSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { join, resolve, dirname } from "node:path";
 import type { BatchRecord, NormalizedFinding, ScanFingerprint, ScanProfile, RunStatus } from "./types.ts";
 import { upgradeFindingList } from "./finding-schema.ts";
 
@@ -63,6 +63,8 @@ export interface BudgetLedger {
   configRevision?: number | null;
   provider?: string | null;
   model?: string | null;
+  /** Compatibility key for historical input estimates. */
+  estimateCompatibilityKey?: string | null;
   cumulativeInputReserved: number;
   cumulativeInputUsed: number;
   cumulativeOutputReserved: number;
@@ -175,6 +177,76 @@ function atomicWrite(path: string, content: string): void {
   renameSync(tmp, path);
 }
 
+/**
+ * Simple file-based advisory lock for ledger operations.
+ * Uses O_CREAT | O_EXCL for atomic acquisition.
+ */
+interface FileLockMetadata {
+  pid: number;
+  hostname: string;
+  acquiredAt: string;
+}
+
+function isFileLockStale(meta: FileLockMetadata | null, lockPath: string): boolean {
+  if (!meta) return true;
+  // Same host: rely on PID liveness.
+  if (meta.hostname === hostname()) {
+    try {
+      process.kill(meta.pid, 0);
+      return false; // alive
+    } catch {
+      return true; // dead
+    }
+  }
+  // Different host: time-based fence (5 minutes) to avoid indefinite lock.
+  const age = Date.now() - new Date(meta.acquiredAt).getTime();
+  return age > 5 * 60 * 1000;
+}
+
+export function acquireFileLock(lockPath: string): boolean {
+  try { mkdirSync(dirname(lockPath), { recursive: true }); } catch { /* ignore */ }
+  const maxWait = 30_000;
+  const start = Date.now();
+  const meta: FileLockMetadata = {
+    pid: process.pid,
+    hostname: hostname(),
+    acquiredAt: new Date().toISOString(),
+  };
+  while (Date.now() - start < maxWait) {
+    try {
+      const fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o644);
+      writeFileSync(fd, JSON.stringify(meta));
+      closeSync(fd);
+      return true;
+    } catch (err: any) {
+      if (err.code !== "EEXIST") throw err;
+      // Lock exists; inspect for staleness.
+      let existing: FileLockMetadata | null = null;
+      try {
+        existing = JSON.parse(readFileSync(lockPath, "utf8")) as FileLockMetadata;
+      } catch {
+        existing = null;
+      }
+      if (isFileLockStale(existing, lockPath)) {
+        try { unlinkSync(lockPath); } catch { /* ignore */ }
+        continue;
+      }
+      // Wait briefly.
+      const end = Date.now() + 20;
+      while (Date.now() < end) { /* busy wait */ }
+    }
+  }
+  throw new Error(`Failed to acquire file lock: ${lockPath}`);
+}
+
+export function releaseFileLock(lockPath: string): void {
+  try {
+    if (existsSync(lockPath)) unlinkSync(lockPath);
+  } catch {
+    // Ignore
+  }
+}
+
 export class LocalJournal {
   readonly dir: string;
   readonly metaPath: string;
@@ -239,7 +311,7 @@ export class LocalJournal {
     runId: string,
     inputTokens: number,
     outputTokens: number,
-    aiConfig?: { configRevision?: number | null; provider?: string | null; model?: string | null },
+    aiConfig?: { configRevision?: number | null; provider?: string | null; model?: string | null; estimateCompatibilityKey?: string | null },
   ): BudgetLedger {
     const now = new Date().toISOString();
     const ledger: BudgetLedger = {
@@ -249,6 +321,7 @@ export class LocalJournal {
         configRevision: aiConfig.configRevision ?? null,
         provider: aiConfig.provider ?? null,
         model: aiConfig.model ?? null,
+        estimateCompatibilityKey: aiConfig.estimateCompatibilityKey ?? null,
       } : {}),
       cumulativeInputReserved: 0,
       cumulativeInputUsed: 0,
@@ -269,8 +342,12 @@ export class LocalJournal {
     runId: string,
     inputTokens: number,
     outputTokens: number,
-    aiConfig?: { configRevision?: number | null; provider?: string | null; model?: string | null },
+    aiConfig?: { configRevision?: number | null; provider?: string | null; model?: string | null; estimateCompatibilityKey?: string | null },
   ): BudgetLedger {
+    // Acquire a file-based lock to serialize concurrent access.
+    const lockPath = join(this.dir, "budget-ledger.lock");
+    const lockAcquired = acquireFileLock(lockPath);
+    try {
     const existing = this.readBudgetLedger();
     if (existing === null && existsSync(this.budgetLedgerPath)) {
       throw new Error("budget ledger is corrupt; cannot resume safely");
@@ -279,8 +356,25 @@ export class LocalJournal {
       if (existing.runId !== runId) {
         throw new Error(`budget ledger run ID mismatch: ledger has ${existing.runId}, requested ${runId}`);
       }
-      if (existing.configuredLimits.inputTokens !== inputTokens || existing.configuredLimits.outputTokens !== outputTokens) {
-        throw new Error(`budget mismatch: ledger has ${existing.configuredLimits.inputTokens}/${existing.configuredLimits.outputTokens}, requested ${inputTokens}/${outputTokens}`);
+      // Allow monotonic increases only. Reject decreases and malformed values.
+      if (!Number.isInteger(inputTokens) || inputTokens <= 0) {
+        throw new Error(`invalid input budget: ${inputTokens}`);
+      }
+      if (!Number.isInteger(outputTokens) || outputTokens <= 0) {
+        throw new Error(`invalid output budget: ${outputTokens}`);
+      }
+      if (inputTokens < existing.configuredLimits.inputTokens) {
+        throw new Error(`budget decrease rejected: requested ${inputTokens} < existing ${existing.configuredLimits.inputTokens}`);
+      }
+      if (outputTokens < existing.configuredLimits.outputTokens) {
+        throw new Error(`budget decrease rejected: requested ${outputTokens} < existing ${existing.configuredLimits.outputTokens}`);
+      }
+      // Update configured limits if increased.
+      if (inputTokens > existing.configuredLimits.inputTokens) {
+        existing.configuredLimits.inputTokens = inputTokens;
+      }
+      if (outputTokens > existing.configuredLimits.outputTokens) {
+        existing.configuredLimits.outputTokens = outputTokens;
       }
       if (aiConfig) {
         if (aiConfig.configRevision != null && existing.configRevision != null && existing.configRevision !== aiConfig.configRevision) {
@@ -292,10 +386,19 @@ export class LocalJournal {
         if (aiConfig.model && existing.model && existing.model !== aiConfig.model) {
           throw new Error(`AI model mismatch: ledger has ${existing.model}, requested ${aiConfig.model}`);
         }
+        if (aiConfig.estimateCompatibilityKey && existing.estimateCompatibilityKey && existing.estimateCompatibilityKey !== aiConfig.estimateCompatibilityKey) {
+          throw new Error(`estimate compatibility key mismatch: ledger has ${existing.estimateCompatibilityKey}, requested ${aiConfig.estimateCompatibilityKey}`);
+        }
+        if (aiConfig.estimateCompatibilityKey && !existing.estimateCompatibilityKey) {
+          existing.estimateCompatibilityKey = aiConfig.estimateCompatibilityKey;
+        }
       }
       return existing;
     }
     return this.createBudgetLedger(runId, inputTokens, outputTokens, aiConfig);
+    } finally {
+      releaseFileLock(lockPath);
+    }
   }
 
   static start(input: {

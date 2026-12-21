@@ -70,7 +70,7 @@ export async function POST(request: Request) {
   if (parsed && typeof parsed === "object" && (parsed as Record<string, unknown>).probe === true) {
     return json({
       effective: effectiveAiConfig(process.env),
-      capabilities: { serverSideAi: true, stageTypes: ["architecture", "module", "investigation"] },
+      capabilities: { serverSideAi: true, stageTypes: ["architecture", "module", "investigation", "reconciliation"] },
     });
   }
 

@@ -306,7 +306,9 @@ test("AI investigator captures hypotheses, bounded context retrieval and request
     cpSync(fixtureDir, target, { recursive: true });
     const result = await runAiAnalysis({
       targetDir: target,
+      runId: "deep-" + Date.now(),
       consent: true,
+      countInputTokens: async () => 5,
       transport: async (request) => {
         if (request.stage === "architecture") {
           return {

@@ -93,7 +93,12 @@ test("stage payloads are validated and require consent", () => {
   assert.ok("input" in validateCliAiStageInput(stage));
   assert.equal("reason" in validateCliAiStageInput({ ...stage, consent: false }), true);
   assert.equal("reason" in validateCliAiStageInput({ ...stage, stageId: "../../etc/passwd" }), true);
+  // Context follow-up stage ids use a hyphen, not a colon, so they match the pattern.
+  assert.ok("input" in validateCliAiStageInput({ ...stage, stageId: "ai:ai-module-4-context", stageType: "module" }));
   assert.equal("reason" in validateCliAiStageInput({ ...stage, stageType: "planning" }), true);
+  // reconciliation is a supported stage type (cross-batch analysis).
+  const reconStage = { stageId: "ai:reconciliation", stageType: "reconciliation" as const, system: "review it", user: "code here", consent: true };
+  assert.ok("input" in validateCliAiStageInput(reconStage));
   assert.equal("reason" in validateCliAiStageInput({ ...stage, system: "" }), true);
   assert.equal("reason" in validateCliAiStageInput({ ...stage, user: "x".repeat(300_001) }), true);
   assert.equal("reason" in validateCliAiStageInput(null), true);

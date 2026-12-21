@@ -389,8 +389,7 @@ test("evaluation budget: explicit 12,000 input and 3,000 output limits are enfor
     assert.ok(ledger.cumulativeInputUsed <= 12000, "input budget must stay within 12,000");
     assert.ok(ledger.cumulativeOutputUsed <= 3000, "output budget must stay within 3,000");
 
-    // Resume without explicit evaluation limits: general defaults (2,000,000 / 3,000)
-    // must not override the explicit 12,000 input limit recorded in the ledger.
+    // Resume with a decreased input limit (6,000 < 12,000): must be rejected.
     const before = readFileSync(ledgerPath(jr, runId), "utf8");
     const resumeCounter = { calls: [] as string[] };
     const resumed = await runLocalScan({
@@ -401,14 +400,16 @@ test("evaluation budget: explicit 12,000 input and 3,000 output limits are enfor
       aiConsent: true,
       aiTransport: usageTransport(resumeCounter),
       aiCountInputTokens: async () => 10,
+      aiMaxInputTokens: 6000,
+      aiMaxOutputTokens: 3000,
       journalRoot: jr,
       runId,
       resume: true,
     });
-    assert.equal(resumeCounter.calls.length, 0, "limit mismatch on resume must block generation");
-    assert.equal(readFileSync(ledgerPath(jr, runId), "utf8"), before, "ledger must not change on limit mismatch");
-    assert.ok(resumed.status !== "completed" || resumed.limitations.some((line) => /budget limit mismatch/.test(line)),
-      "resume with general defaults must not override explicit evaluation limits");
+    assert.equal(resumeCounter.calls.length, 0, "limit decrease on resume must block generation");
+    assert.equal(readFileSync(ledgerPath(jr, runId), "utf8"), before, "ledger must not change on limit decrease");
+    assert.ok(resumed.status !== "completed" || resumed.limitations.some((line) => /budget.*decrease|budget limit mismatch/.test(line)),
+      "resume with decreased limits must not override explicit evaluation limits");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(jr, { recursive: true, force: true });

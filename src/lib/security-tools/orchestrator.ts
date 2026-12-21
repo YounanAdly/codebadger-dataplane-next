@@ -582,7 +582,9 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     if (aiOnlyContinuation) {
       // Restore the original ledger when it exists; initialize it once with the
       // exact limits and accepted AI config identity when it is still absent.
-      journal.restoreBudgetLedger(
+              const { createHash } = await import("node:crypto");
+        const compatKey = createHash("sha256").update(`${options.aiModel ?? ""}|${options.aiMaxInputTokens ?? 2_000_000}|${options.aiMaxOutputTokens ?? 3_000}|${options.aiConfigRevision ?? ""}`).digest("hex");
+        journal.restoreBudgetLedger(
         journal.runId,
         options.aiMaxInputTokens ?? 2_000_000,
         options.aiMaxOutputTokens ?? 3_000,
@@ -590,6 +592,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           configRevision: options.aiConfigRevision ?? null,
           provider: options.aiProvider ?? null,
           model: options.aiModel ?? null,
+          estimateCompatibilityKey: compatKey,
         },
       );
     }
