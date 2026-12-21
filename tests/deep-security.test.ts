@@ -171,6 +171,7 @@ test("incremental resume transitions 10 -> 9 -> 9, invalidates changed AI module
       ai: true,
       aiConsent: true,
       aiTransport: fakeTransport,
+      aiCountInputTokens: async () => 10,
       engines: "none",
       journalRoot,
     });
@@ -228,6 +229,7 @@ test("incremental resume transitions 10 -> 9 -> 9, invalidates changed AI module
       ai: true,
       aiConsent: true,
       aiTransport: fakeTransport,
+      aiCountInputTokens: async () => 10,
       engines: "none",
       journalRoot,
       runId: first.runId,
@@ -280,6 +282,7 @@ test("incremental resume transitions 10 -> 9 -> 9, invalidates changed AI module
       ai: true,
       aiConsent: true,
       aiTransport: fakeTransport,
+      aiCountInputTokens: async () => 10,
       engines: "none",
       journalRoot,
       runId: first.runId,

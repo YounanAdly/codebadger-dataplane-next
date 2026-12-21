@@ -557,6 +557,7 @@ test("Phase 4 incremental resume reuses unchanged completed batches, invalidates
       ai: true,
       aiConsent: true,
       aiTransport: fakeTransport,
+      aiCountInputTokens: async () => 10,
       engines: "none",
       journalRoot,
     });
@@ -593,6 +594,7 @@ test("Phase 4 incremental resume reuses unchanged completed batches, invalidates
       ai: true,
       aiConsent: true,
       aiTransport: fakeTransport,
+      aiCountInputTokens: async () => 10,
       engines: "none",
       journalRoot,
       runId: first.runId,
@@ -777,7 +779,7 @@ test("Phase 4 orchestrator writes context/reconciliation artifacts and preserves
     assert.equal(baseline.findings.length, 10);
 
     const aiRun = await runLocalScan({
-      targetDir: target, profile: "light", offline: false, ai: true, aiConsent: true, aiTransport: transport, engines: "none", journalRoot,
+      targetDir: target, profile: "light", offline: false, ai: true, aiConsent: true, aiTransport: transport, aiCountInputTokens: async () => 10, engines: "none", journalRoot,
     });
     assert.equal(aiRun.status, "completed");
     assert.ok(calls > 0);

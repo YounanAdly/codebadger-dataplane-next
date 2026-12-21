@@ -202,6 +202,54 @@ test("every supported provider executes against its own request shape", async (t
   }
 });
 
+test("exact input counting uses Gemini countTokens without generating", async (t) => {
+  withEnv(t, { AI_PROVIDER: "gemini", GEMINI_API_KEY: "g-key", GEMINI_MODEL: "gemini-test" });
+  const seen: Array<{ url: string; body: string }> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push({ url: String(url), body: String(init?.body ?? "") });
+    return new Response(JSON.stringify({ totalTokens: 123 }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const result = await executeCliAiStage({
+    stageId: "ai:token-count",
+    stageType: "module",
+    system: "EXACT_SYSTEM_TEXT",
+    user: "EXACT_USER_TEXT",
+    consent: true,
+    configRevision: 0,
+    expectedProvider: "gemini",
+    expectedModel: "gemini-test",
+  }, { fetchImpl });
+  assert.equal(result.usage.promptTokens, 123);
+  assert.equal(result.usage.outputTokens, 0);
+  assert.equal(result.usage.totalTokens, 123);
+  assert.equal(JSON.parse(result.text).totalTokens, 123);
+  assert.equal(seen.length, 1, "only one provider request is made");
+  assert.match(seen[0].url, /gemini-test:countTokens$/);
+  assert.doesNotMatch(seen[0].url, /generateContent/);
+  const body = JSON.parse(seen[0].body);
+  assert.equal(body.generateContentRequest.systemInstruction.parts[0].text, "EXACT_SYSTEM_TEXT");
+  assert.equal(body.generateContentRequest.contents[0].parts[0].text, "EXACT_USER_TEXT");
+});
+
+test("invalid countTokens responses fail closed without generation", async (t) => {
+  withEnv(t, { AI_PROVIDER: "gemini", GEMINI_API_KEY: "g-key", GEMINI_MODEL: "gemini-test" });
+  let calls = 0;
+  let seenUrl = "";
+  const fetchImpl = (async (url: string) => {
+    calls += 1;
+    seenUrl = String(url);
+    return new Response(JSON.stringify({ totalTokens: "123" }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  await assert.rejects(
+    executeCliAiStage({ ...stage, stageId: "ai:token-count", stageType: "module" }, { fetchImpl }),
+    /countTokens|totalTokens/,
+    "invalid token count response must fail closed",
+  );
+  assert.equal(calls, 1);
+  assert.match(seenUrl, /countTokens$/);
+  assert.doesNotMatch(seenUrl, /generateContent/);
+});
+
 test("every supported provider maps a failure safely without leaking the prompt", async (t) => {
   const entries = [
     { provider: "gemini", env: { AI_PROVIDER: "gemini", GEMINI_API_KEY: "g-key" } },

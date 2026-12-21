@@ -60,7 +60,7 @@ test("AI analysis refuses to run without explicit consent", async () => {
   const dir = repo();
   try {
     const result = await runAiAnalysis({ targetDir: dir,
-      runId: "test-analysis-3",
+      runId: "test-analysis-3-" + Date.now() + "-" + Math.random().toString(36).slice(2),
       consent: false, countInputTokens: async () => 5 });
     assert.equal(result.status, "skipped");
     assert.match(result.error ?? "", /explicit authorization/);
@@ -129,7 +129,7 @@ test("analysis keeps real findings and records dropped ones", async () => {
         requestId: null,
       };
     };
-    const result = await runAiAnalysis({ targetDir: dir, runId: "test-analysis-5", consent: true, transport: transport as any, maxBatches: 2, maxOutputTokens: 100000, countInputTokens: async () => 5 });
+    const result = await runAiAnalysis({ targetDir: dir, runId: "test-analysis-5-" + Date.now() + "-" + Math.random().toString(36).slice(2), consent: true, transport: transport as any, maxBatches: 2, maxOutputTokens: 100000, countInputTokens: async () => 5 });
     assert.equal(result.status, "completed");
     assert.ok(result.findings.length >= 1);
     assert.ok(result.findings.every((finding) => finding.file === "src/db.js"));
@@ -199,7 +199,7 @@ test("a failed AI stage is isolated and does not retry", async () => {
       calls += 1;
       throw new Error("provider exploded");
     };
-    const result = await runAiAnalysis({ targetDir: dir, runId: "test-analysis-8", consent: true, transport: transport as any, maxBatches: 1, countInputTokens: async () => 5 });
+    const result = await runAiAnalysis({ targetDir: dir, runId: "test-analysis-8-" + Date.now() + "-" + Math.random().toString(36).slice(2), consent: true, transport: transport as any, maxBatches: 1, countInputTokens: async () => 5 });
     assert.equal(result.status, "failed");
     assert.match(result.error ?? "", /provider exploded/);
     assert.equal(calls, 2, "one architecture attempt and one module attempt, no retry");

@@ -1010,6 +1010,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       return result;
     }
   }
+  try {
   // Restore budget from durable ledger if resuming
   const maxInputTokensVal = Math.max(1, Math.floor(options.maxInputTokens ?? 12_000));
   const maxOutputTokensVal = Math.max(1, Math.floor(options.maxOutputTokens ?? 3_000));
@@ -1025,25 +1026,24 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         if (existing.configuredLimits.inputTokens !== maxInputTokensVal || existing.configuredLimits.outputTokens !== maxOutputTokensVal) {
           throw new Error("budget limit mismatch on resume");
         }
-        const resumedSet = new Set(options.resumeStageIds ?? []);
-        if (resumedSet.size > 0 && Array.isArray(existing.entries)) {
-          // Recalculate budget from reused stages only
-          let calcInput = 0;
-          let calcOutput = 0;
-          for (const entry of existing.entries) {
-            if (entry.status === "completed" && entry.stageId && resumedSet.has(entry.stageId)) {
-              calcInput += typeof entry.countedInputTokens === "number" ? entry.countedInputTokens : 0;
-              calcOutput += typeof entry.actualOutputTokens === "number" ? entry.actualOutputTokens : (typeof entry.reservedOutputTokens === "number" ? entry.reservedOutputTokens : 0);
-            }
+        // Budget usage belongs to the entire Run ID. Restore the complete historical
+        // ledger. Never filter by currently reused stages and never refund tokens that
+        // were consumed or reserved by invalidated or interrupted requests.
+        const entries = Array.isArray(existing.entries) ? existing.entries : [];
+        let ledgerInputUsed = 0;
+        let ledgerOutputUsed = 0;
+        for (const entry of entries) {
+          ledgerInputUsed += typeof entry.countedInputTokens === "number" ? entry.countedInputTokens : 0;
+          if (entry.status === "completed" && typeof entry.actualOutputTokens === "number") {
+            ledgerOutputUsed += entry.actualOutputTokens;
+          } else {
+            ledgerOutputUsed += typeof entry.reservedOutputTokens === "number" ? entry.reservedOutputTokens : 0;
           }
-          inputTokensUsedVal = calcInput;
-          outputTokensUsedVal = calcOutput;
-        } else {
-          inputTokensUsedVal = existing.cumulativeInputUsed ?? 0;
-          outputTokensUsedVal = existing.cumulativeOutputUsed ?? 0;
         }
-        inputBudgetExhaustedVal = false;
-        outputBudgetExhaustedVal = false;
+        inputTokensUsedVal = Math.max(existing.cumulativeInputUsed ?? 0, ledgerInputUsed);
+        outputTokensUsedVal = Math.max(existing.cumulativeOutputUsed ?? 0, ledgerOutputUsed);
+        inputBudgetExhaustedVal = inputTokensUsedVal >= maxInputTokensVal;
+        outputBudgetExhaustedVal = outputTokensUsedVal >= maxOutputTokensVal;
       } catch (err) {
         result.status = "failed";
         result.error = err instanceof Error ? err.message : String(err);
@@ -1108,6 +1108,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     // Reserve input
     inputTokensUsedVal += countedInput;
     const boundedMaxOutput = Math.min(remainingOutput, request.maxOutputTokens ?? 256);
+    // Reserve output conservatively before dispatch. An interrupted request keeps this reservation.
+    outputTokensUsedVal += boundedMaxOutput;
     const boundedRequest: AiTransportRequest = {
       ...request,
       maxOutputTokens: boundedMaxOutput,
@@ -1147,6 +1149,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       ledger.cumulativeInputReserved += countedInput;
       ledger.cumulativeInputUsed += countedInput;
       ledger.cumulativeOutputReserved += boundedMaxOutput;
+      ledger.cumulativeOutputUsed += boundedMaxOutput;
       ledger.entries.push({
         requestId: "unknown",
         stageId: request.stageId ?? "unknown",
@@ -1165,7 +1168,7 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
     const answer = await transport(boundedRequest);
     if (typeof answer === "string") {
       lastExecution = null;
-      outputTokensUsedVal += boundedMaxOutput;
+      // Full reservation was already added before dispatch; keep it when usage metadata is absent.
       if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
       // Settle ledger for string responses (retain full reservation; no authoritative usage metadata)
       if (options.runId) {
@@ -1178,7 +1181,6 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
             lastEntry.status = "completed";
             lastEntry.completedAt = new Date().toISOString();
           }
-          ledger.cumulativeOutputUsed += boundedMaxOutput;
           mkdirSync(join(resolveJournalRoot(options), options.runId), { recursive: true });
           const tmpPath = ledgerPath2 + "." + process.pid + ".tmp";
           writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
@@ -1194,15 +1196,28 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
       requestId: answer.requestId ?? null,
     };
     const usage = answer.usage;
-    if (usage?.reported && typeof usage.totalTokens === "number") {
+    const reportedTotal = usage?.reported && typeof usage.totalTokens === "number"
+      && Number.isFinite(usage.totalTokens) && usage.totalTokens >= 0 && Number.isInteger(usage.totalTokens)
+      ? usage.totalTokens
+      : null;
+    if (reportedTotal !== null) {
       tokensReported = true;
-      tokensUsed += Math.max(0, usage.totalTokens);
+      tokensUsed += reportedTotal;
     }
-    if (usage?.reported && typeof usage.outputTokens === "number") {
-      outputTokensUsedVal += Math.max(0, usage.outputTokens) + Math.max(0, usage.thoughtsTokens ?? 0);
-    } else {
-      outputTokensUsedVal += boundedMaxOutput;
-    }
+    // Provider-reported output usage is authoritative only when it is complete and valid.
+    // Missing, incomplete, invalid or uncertain metadata keeps the full reservation.
+    const rawOutput = usage?.reported && typeof usage.outputTokens === "number" ? usage.outputTokens : null;
+    const rawThoughts = usage?.thoughtsTokens;
+    const thoughtsValid = rawThoughts === null || rawThoughts === undefined
+      || (typeof rawThoughts === "number" && Number.isFinite(rawThoughts) && rawThoughts >= 0 && Number.isInteger(rawThoughts));
+    const outputMetadataValid = rawOutput !== null
+      && Number.isFinite(rawOutput) && rawOutput >= 0 && Number.isInteger(rawOutput)
+      && thoughtsValid;
+    const reportedOutputTokens = outputMetadataValid ? rawOutput + (rawThoughts ?? 0) : null;
+    const settledOutput = reportedOutputTokens ?? boundedMaxOutput;
+    // The conservative reservation was already added before dispatch. Adjust to the
+    // provider-reported usage when available; keep the reservation when metadata is absent.
+    outputTokensUsedVal += settledOutput - boundedMaxOutput;
     if (outputTokensUsedVal >= maxOutputTokensVal) outputBudgetExhaustedVal = true;
     // Settle ledger
     if (options.runId) {
@@ -1211,17 +1226,11 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
         const ledger = JSON.parse(readFileSync(ledgerPath2, "utf8"));
         const lastEntry = ledger.entries[ledger.entries.length - 1];
         if (lastEntry) {
-          lastEntry.actualOutputTokens = (usage?.reported && typeof usage.outputTokens === "number")
-            ? Math.max(0, usage.outputTokens) + Math.max(0, usage.thoughtsTokens ?? 0)
-            : null;
+          lastEntry.actualOutputTokens = reportedOutputTokens;
           lastEntry.status = "completed";
           lastEntry.completedAt = new Date().toISOString();
         }
-        if (usage?.reported && typeof usage.outputTokens === "number") {
-          ledger.cumulativeOutputUsed += Math.max(0, usage.outputTokens) + Math.max(0, usage.thoughtsTokens ?? 0);
-        } else {
-          ledger.cumulativeOutputUsed += boundedMaxOutput;
-        }
+        ledger.cumulativeOutputUsed += settledOutput - boundedMaxOutput;
         const tmpPath = ledgerPath2 + "." + process.pid + ".tmp";
         writeFileSync(tmpPath, JSON.stringify(ledger, null, 2) + "\n", "utf8");
         renameSync(tmpPath, ledgerPath2);
@@ -2014,6 +2023,8 @@ export async function runAiAnalysis(options: AiAnalysisOptions): Promise<AiAnaly
   const nonUserDeferred = result.coverage.deferredFiles.some((entry) => entry.reason !== "user-deferred");
   if (result.status === "completed" && (result.coverage.pendingFiles.length > 0 || nonUserDeferred)) result.status = "partial";
   if (failed.length > 0 && !result.error) result.error = failed[0].error;
-  if (runLock && options.runId) releaseRunLock(options.runId, runLock, options.journalRoot);
   return result;
+  } finally {
+    if (runLock && options.runId) releaseRunLock(options.runId, runLock, options.journalRoot);
+  }
 }

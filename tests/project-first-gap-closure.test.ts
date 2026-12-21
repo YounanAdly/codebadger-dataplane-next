@@ -139,7 +139,7 @@ test("granular resume reuses unchanged module stages, invalidates only changed m
       if (request.stage === "reconciliation") return JSON.stringify({ findings: [], assessments: [] });
       return JSON.stringify({ findings: [] });
     };
-    const base = { targetDir: dir, journalRoot, runId: "granular-test", profile: "light" as const, engines: "none", ai: true, aiConsent: true, aiTransport: transport as any };
+    const base = { targetDir: dir, journalRoot, runId: "granular-test", profile: "light" as const, engines: "none", ai: true, aiConsent: true, aiTransport: transport as any, aiCountInputTokens: async () => 10 };
     const run1 = await runLocalScan(base);
     assert.equal(run1.status === "failed", false);
     assert.equal(calls.filter((id) => id.startsWith("ai:ai-module-")).length, 2);

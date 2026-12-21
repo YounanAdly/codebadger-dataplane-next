@@ -21,11 +21,12 @@
  * - provider-reported usage is returned as-is (never estimated).
  */
 import { resolveAiConfig, preflightAiRequest, providerConfigured, modelFor, type ResolvedAiConfig } from "./reviewer-core/ai-capabilities.ts";
-import { assessTransportResult, sendProviderRequest } from "./reviewer-core/provider-transport.ts";
+import { assessTransportResult, geminiCountTokens, sendProviderRequest } from "./reviewer-core/provider-transport.ts";
 import { AiAttemptError } from "./reviewer-core/ai-errors.ts";
 import type { AiUsage } from "./reviewer-core/ai-store.ts";
 
 export const CLI_AI_STAGE_LABEL = "cli-ai-stage";
+export const CLI_AI_COUNT_STAGE_ID = "ai:token-count";
 export const CLI_AI_STAGE_MAX_BODY_BYTES = 400_000;
 export const CLI_AI_STAGE_MAX_SYSTEM_CHARS = 20_000;
 export const CLI_AI_STAGE_MAX_USER_CHARS = 300_000;
@@ -193,6 +194,27 @@ export async function executeCliAiStage(
   }
   // Reject an unusable model/credential before any provider traffic.
   preflightAiRequest(config, "review", process.env);
+
+  // Exact provider-side token counting for the CLI server-side transport.
+  // The counted content is exactly the content generation would receive.
+  if (input.stageId === CLI_AI_COUNT_STAGE_ID) {
+    if (config.provider !== "gemini") {
+      throw new AiAttemptError({ errorClass: "configured_provider_unavailable", retryable: false, outcome: "config", detail: "configured provider does not support exact token counting" });
+    }
+    const counted = await geminiCountTokens({ model: config.model, system: input.system, user: input.user, fetchImpl: options.fetchImpl });
+    if (!Number.isInteger(counted.totalTokens) || counted.totalTokens < 0) {
+      throw new AiAttemptError({ errorClass: "provider_error", retryable: false, outcome: "other", detail: "countTokens returned an invalid token count" });
+    }
+    return {
+      text: JSON.stringify({ totalTokens: counted.totalTokens }),
+      provider: config.provider,
+      model: config.model,
+      usage: { reported: true, promptTokens: counted.totalTokens, outputTokens: 0, thoughtsTokens: 0, totalTokens: counted.totalTokens },
+      finishReason: "STOP",
+      modelVersion: null,
+      configRevision: effective.revision,
+    };
+  }
 
   const result = await sendProviderRequest({
     provider: config.provider,

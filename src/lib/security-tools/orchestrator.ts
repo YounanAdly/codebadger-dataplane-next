@@ -95,6 +95,12 @@ export interface ScanOptions {
   aiMaxRequests?: number;
   aiMaxDurationMs?: number;
   aiMaxTokens?: number;
+  /** Explicit cumulative input token budget for AI evaluation (defaults to the general 2,000,000 default). */
+  aiMaxInputTokens?: number;
+  /** Explicit cumulative output token budget for AI evaluation (defaults to 3,000). */
+  aiMaxOutputTokens?: number;
+  /** Exact input token counter used before generation. Required when GEMINI_API_KEY is absent (fail-closed). */
+  aiCountInputTokens?: (system: string, user: string) => Promise<number>;
   /** Model context budget for deterministic AI context construction. */
   aiMaxContextTokens?: number;
   aiReservedOutputTokens?: number;
@@ -805,11 +811,19 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           resumeStageIds: resumedStageIds,
           resumedArchitecture,
           transport: options.aiTransport,
-          maxInputTokens: 2_000_000,
-          maxOutputTokens: 3_000,
+          maxInputTokens: options.aiMaxInputTokens ?? 2_000_000,
+          maxOutputTokens: options.aiMaxOutputTokens ?? 3_000,
           countInputTokens: async (system: string, user: string) => {
+            if (options.aiCountInputTokens) {
+              return options.aiCountInputTokens(system, user);
+            }
+            if (options.aiTransport) {
+              // An injected transport must supply an exact counter before dispatch.
+              // Never authorize a request with a character-based estimate.
+              throw new Error("input token counting is unavailable for the injected transport; generation blocked (fail-closed)");
+            }
             if (!process.env.GEMINI_API_KEY?.trim()) {
-              return Math.ceil((system.length + user.length) / 4);
+              throw new Error("input token counting is unavailable without GEMINI_API_KEY; generation blocked (fail-closed)");
             }
             const { geminiCountTokens } = await import("../reviewer-core/provider-transport.ts");
             const model = process.env.GEMINI_MODEL?.trim() || (await import("../reviewer-core/gemini-model.ts")).DEFAULT_GEMINI_MODEL;
