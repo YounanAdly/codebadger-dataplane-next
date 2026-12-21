@@ -376,13 +376,15 @@ export async function geminiCountTokens(request: CountTokensRequest): Promise<Co
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY is not set; cannot count tokens");
   }
+  const countUrl = `${GEMINI_BASE}/${encodeURIComponent(request.model)}:countTokens`;
   const response = await doFetch(
-    `${GEMINI_BASE}/${encodeURIComponent(request.model)}:countTokens`,
+    countUrl,
     {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
         generateContentRequest: {
+          model: request.model.startsWith("models/") ? request.model : `models/${request.model}`,
           systemInstruction: { parts: [{ text: request.system }] },
           contents: [{ role: "user", parts: [{ text: request.user }] }],
         },
@@ -391,7 +393,7 @@ export async function geminiCountTokens(request: CountTokensRequest): Promise<Co
   );
   if (!response.ok) {
     const body = await response.text().catch(() => "");
-    throw new Error(`countTokens failed: HTTP ${response.status} ${body.slice(0, 200)}`);
+    throw new Error(`countTokens failed: ${countUrl} HTTP ${response.status} ${body.slice(0, 200)}`);
   }
   const data = await response.json().catch(() => null);
   if (!data || typeof data.totalTokens !== "number" || !Number.isFinite(data.totalTokens)) {

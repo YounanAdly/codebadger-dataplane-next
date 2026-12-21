@@ -275,3 +275,45 @@ test("every supported provider maps a failure safely without leaking the prompt"
     );
   }
 });
+
+test("countTokens request carries the normalized nested model field", async (t) => {
+  withEnv(t, { AI_PROVIDER: "gemini", GEMINI_API_KEY: "g-key", GEMINI_MODEL: "gemini-bare" });
+  const seen: Array<{ url: string; body: string }> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    seen.push({ url: String(url), body: String(init?.body ?? "") });
+    return new Response(JSON.stringify({ totalTokens: 7 }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  await executeCliAiStage({ ...stage, stageId: "ai:token-count", stageType: "module" }, { fetchImpl });
+  assert.equal(seen.length, 1);
+  const body = JSON.parse(seen[0].body);
+  assert.equal(body.generateContentRequest.model, "models/gemini-bare");
+  assert.match(seen[0].url, /gemini-bare:countTokens$/);
+});
+
+test("countTokens request does not double-prefix an already-prefixed model", async (t) => {
+  withEnv(t, { AI_PROVIDER: "gemini", GEMINI_API_KEY: "g-key", GEMINI_MODEL: "models/gemini-prefixed" });
+  const seen: Array<{ body: string }> = [];
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    seen.push({ body: String(init?.body ?? "") });
+    return new Response(JSON.stringify({ totalTokens: 9 }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  await executeCliAiStage({ ...stage, stageId: "ai:token-count", stageType: "module" }, { fetchImpl });
+  const body = JSON.parse(seen[0].body);
+  assert.equal(body.generateContentRequest.model, "models/gemini-prefixed");
+});
+
+test("countTokens Gemini HTTP error fails closed with HTTP status in message", async (t) => {
+  withEnv(t, { AI_PROVIDER: "gemini", GEMINI_API_KEY: "g-key", GEMINI_MODEL: "gemini-test" });
+  const fetchImpl = (async () => new Response(JSON.stringify({ error: { code: 400, message: "Bad request" } }), {
+    status: 400, headers: { "content-type": "application/json" },
+  })) as unknown as typeof fetch;
+  await assert.rejects(
+    executeCliAiStage({ ...stage, stageId: "ai:token-count", stageType: "module" }, { fetchImpl }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(String((error as Error).message), /countTokens failed/);
+      assert.match(String((error as Error).message), /HTTP 400/);
+      return true;
+    },
+  );
+});

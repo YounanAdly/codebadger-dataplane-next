@@ -107,9 +107,10 @@ export async function POST(request: Request) {
       }, 400);
     }
     const failure = localReviewFailure(error);
-    // Safe detail only: a provider error code and class, never the prompt,
-    // the credential, or the raw provider body.
-    console.error("[cli-ai-stage] failed", failure.body.errorCode);
+    // Diagnostics: HTTP status + a sanitized, truncated provider error message.
+    // Never log the prompt, source, credential, or full request body.
+    const safeDetail = error instanceof Error ? error.message.slice(0, 500) : "unknown error";
+    console.error("[cli-ai-stage] failed", failure.body.errorCode, "status=" + failure.status, "detail=" + safeDetail);
     return json(failure.body, failure.status);
   }
 }
