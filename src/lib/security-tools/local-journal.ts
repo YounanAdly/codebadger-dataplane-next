@@ -59,6 +59,10 @@ export interface BudgetLedgerEntry {
 export interface BudgetLedger {
   runId: string;
   configuredLimits: { inputTokens: number; outputTokens: number };
+  /** Accepted AI configuration identity for an AI-only continuation (additive). */
+  configRevision?: number | null;
+  provider?: string | null;
+  model?: string | null;
   cumulativeInputReserved: number;
   cumulativeInputUsed: number;
   cumulativeOutputReserved: number;
@@ -231,11 +235,21 @@ export class LocalJournal {
   }
 
   /** Create a new budget ledger with the given limits. */
-  createBudgetLedger(runId: string, inputTokens: number, outputTokens: number): BudgetLedger {
+  createBudgetLedger(
+    runId: string,
+    inputTokens: number,
+    outputTokens: number,
+    aiConfig?: { configRevision?: number | null; provider?: string | null; model?: string | null },
+  ): BudgetLedger {
     const now = new Date().toISOString();
     const ledger: BudgetLedger = {
       runId,
       configuredLimits: { inputTokens, outputTokens },
+      ...(aiConfig ? {
+        configRevision: aiConfig.configRevision ?? null,
+        provider: aiConfig.provider ?? null,
+        model: aiConfig.model ?? null,
+      } : {}),
       cumulativeInputReserved: 0,
       cumulativeInputUsed: 0,
       cumulativeOutputReserved: 0,
@@ -251,18 +265,37 @@ export class LocalJournal {
   }
 
   /** Restore or create a budget ledger. Fails closed if corrupt. */
-  restoreBudgetLedger(runId: string, inputTokens: number, outputTokens: number): BudgetLedger {
+  restoreBudgetLedger(
+    runId: string,
+    inputTokens: number,
+    outputTokens: number,
+    aiConfig?: { configRevision?: number | null; provider?: string | null; model?: string | null },
+  ): BudgetLedger {
     const existing = this.readBudgetLedger();
     if (existing === null && existsSync(this.budgetLedgerPath)) {
       throw new Error("budget ledger is corrupt; cannot resume safely");
     }
     if (existing) {
+      if (existing.runId !== runId) {
+        throw new Error(`budget ledger run ID mismatch: ledger has ${existing.runId}, requested ${runId}`);
+      }
       if (existing.configuredLimits.inputTokens !== inputTokens || existing.configuredLimits.outputTokens !== outputTokens) {
         throw new Error(`budget mismatch: ledger has ${existing.configuredLimits.inputTokens}/${existing.configuredLimits.outputTokens}, requested ${inputTokens}/${outputTokens}`);
       }
+      if (aiConfig) {
+        if (aiConfig.configRevision != null && existing.configRevision != null && existing.configRevision !== aiConfig.configRevision) {
+          throw new Error(`AI configuration revision mismatch: ledger has ${existing.configRevision}, requested ${aiConfig.configRevision}`);
+        }
+        if (aiConfig.provider && existing.provider && existing.provider !== aiConfig.provider) {
+          throw new Error(`AI provider mismatch: ledger has ${existing.provider}, requested ${aiConfig.provider}`);
+        }
+        if (aiConfig.model && existing.model && existing.model !== aiConfig.model) {
+          throw new Error(`AI model mismatch: ledger has ${existing.model}, requested ${aiConfig.model}`);
+        }
+      }
       return existing;
     }
-    return this.createBudgetLedger(runId, inputTokens, outputTokens);
+    return this.createBudgetLedger(runId, inputTokens, outputTokens, aiConfig);
   }
 
   static start(input: {
@@ -476,6 +509,8 @@ export interface ResumeCompatibility {
   reasons: string[];
   completedBatchIds: string[];
   snapshotChanged: boolean;
+  /** True only when the one supported AI activation change was accepted. */
+  aiOnlyActivation?: boolean;
 }
 
 /**
@@ -485,7 +520,19 @@ export interface ResumeCompatibility {
  * match the current files. Non-content drift (rules/tools/config/prompt/DB)
  * still invalidates the whole resume.
  */
-export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFingerprint, options: { allowSnapshotDrift?: boolean } = {}): ResumeCompatibility {
+export function checkResumeCompatibility(
+  journal: LoadedJournal,
+  current: ScanFingerprint,
+  options: {
+    allowSnapshotDrift?: boolean;
+    /** Explicit AI-only continuation: accepts only the exact activation of AI on a deterministic run. */
+    allowAiActivation?: boolean;
+    /** Configuration hash of the same scan with AI disabled. */
+    aiDisabledConfigHash?: string;
+    /** Require graph fingerprints to match too (AI-only continuation). */
+    strictScanIdentity?: boolean;
+  } = {},
+): ResumeCompatibility {
   const reasons: string[] = [];
   const saved = journal.meta.fingerprint;
   if (journal.meta.commitSha !== current.commitSha) {
@@ -493,13 +540,31 @@ export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFi
   }
   if (saved.ruleCatalog !== current.ruleCatalog) reasons.push("rule catalog fingerprint changed");
   if (saved.profile !== current.profile) reasons.push(`profile changed: ${saved.profile} vs current ${current.profile}`);
-  if ((saved.configHash ?? null) !== (current.configHash ?? null)) reasons.push("scan configuration fingerprint changed");
+  let aiOnlyActivation = false;
+  if ((saved.configHash ?? null) !== (current.configHash ?? null)) {
+    // AI-only continuation accepts exactly one supported change: the saved run
+    // used the deterministic configuration (AI disabled), and the current
+    // configuration differs only by enabling AI.
+    const activationAllowed = options.allowAiActivation === true
+      && typeof options.aiDisabledConfigHash === "string"
+      && saved.configHash === options.aiDisabledConfigHash
+      && current.configHash !== options.aiDisabledConfigHash;
+    if (activationAllowed) {
+      aiOnlyActivation = true;
+    } else {
+      reasons.push("scan configuration fingerprint changed");
+    }
+  }
   const snapshotChanged = (saved.snapshotId ?? null) !== (current.snapshotId ?? null);
   if (snapshotChanged) {
     const message = `workspace snapshot changed: journal ${saved.snapshotId ? saved.snapshotId.slice(0, 12) : "none"} vs current ${current.snapshotId ? current.snapshotId.slice(0, 12) : "none"}`;
     if (!options.allowSnapshotDrift) reasons.push(message);
   }
   if ((saved.aiPromptVersion ?? null) !== (current.aiPromptVersion ?? null)) reasons.push("AI prompt/context version changed");
+  if (options.strictScanIdentity) {
+    if ((saved.semanticGraphFingerprint ?? null) !== (current.semanticGraphFingerprint ?? null)) reasons.push("semantic graph fingerprint changed");
+    if ((saved.dependencyGraphFingerprint ?? null) !== (current.dependencyGraphFingerprint ?? null)) reasons.push("dependency graph fingerprint changed");
+  }
   const savedDb = saved.databaseRevisions ?? {};
   const currentDb = current.databaseRevisions ?? {};
   for (const key of new Set([...Object.keys(savedDb), ...Object.keys(currentDb)])) {
@@ -515,6 +580,7 @@ export function checkResumeCompatibility(journal: LoadedJournal, current: ScanFi
     compatible: reasons.length === 0,
     reasons,
     snapshotChanged,
+    ...(aiOnlyActivation ? { aiOnlyActivation: true } : {}),
     completedBatchIds: Object.values(journal.batches)
       .filter((batch) => batch.status === "completed")
       .map((batch) => batch.id),

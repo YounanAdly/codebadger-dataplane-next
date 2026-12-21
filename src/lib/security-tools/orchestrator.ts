@@ -108,6 +108,10 @@ export interface ScanOptions {
   aiChunkOverlapLines?: number;
   /** Explicitly let the operator defer remaining eligible files at a budget stop. */
   aiDeferRemaining?: boolean;
+  /** Accepted AI configuration identity persisted in the continuation ledger. */
+  aiConfigRevision?: number | null;
+  aiProvider?: string | null;
+  aiModel?: string | null;
   onProgress?: (event: { batchId: string; status: string; message?: string }) => void;
 }
 
@@ -298,60 +302,111 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   if (!workspaceSnapshot.gitStatusIncluded) limitations.push("git status could not be read; snapshot covers filesystem files only");
   const databaseRevisions = databaseRevisionFingerprint(toolRoot);
 
+  // The exact deterministic configuration hash. An AI-only continuation may
+  // activate AI only when the saved run used precisely this configuration.
+  const aiDisabledConfigHash = sha256(JSON.stringify({ profile, offline, ai: false, semgrepRules: options.semgrepRules ?? null, engines: options.engines ?? null })).slice(0, 32);
+  let preloadedJournal: ReturnType<typeof readJournal> = null;
+  if (options.resume) {
+    if (!options.runId) throw new Error("resume needs an explicit --run-id");
+    preloadedJournal = readJournal(options.runId, options.journalRoot);
+    if (!preloadedJournal) throw new Error(`no local journal found for run ${options.runId}`);
+  }
+  // Explicit AI-only continuation: the saved run is deterministic and the only
+  // supported configuration change is enabling AI. Normal resume stays strict.
+  const aiOnlyContinuation = !!preloadedJournal && aiRequested
+    && (preloadedJournal.meta.fingerprint.configHash ?? null) === aiDisabledConfigHash;
+  let savedSummary: any = null;
+  if (aiOnlyContinuation) {
+    if (!options.aiConsent) throw new Error("AI-only continuation requires explicit --ai-consent");
+    if (resolve(preloadedJournal!.meta.targetDir) !== targetDir) {
+      throw new Error(`AI-only continuation target changed: journal ${preloadedJournal!.meta.targetDir} vs current ${targetDir}`);
+    }
+    try {
+      savedSummary = JSON.parse(readFileSync(join(preloadedJournal!.path, "summary.json"), "utf8"));
+    } catch {
+      savedSummary = null;
+    }
+  }
+
   let analysisIndex: RepositoryContextIndex | null = null;
   let semanticGraph: SemanticGraph | null = null;
   let dataflow: DataflowResult | null = null;
   let dependencyGraph: NuGetDependencyGraph | null = null;
   let dataflowFindings: NormalizedFinding[] = [];
-  try {
-    analysisIndex = buildRepositoryContextIndex(targetDir);
-    const graphFiles = analysisIndex.files.map((file) => ({ path: file.path, content: file.content }));
-    semanticGraph = buildSemanticProjectGraph(graphFiles);
-    const dotnetDataflow = analyzeDotnetDataflow(graphFiles);
-    const ecosystemDataflow = analyzeEcosystemDataflow(graphFiles);
-    // Normalize ecosystem dataflow endpoints into the semantic graph so that
-    // architecture/module stages receive the real endpoint metadata (21 endpoints)
-    // instead of the empty semantic-graph endpoint collection.
-    if (semanticGraph && ecosystemDataflow.endpoints) {
-      const existingKeys = new Set(semanticGraph.endpoints.map((e) => `${e.file}:${e.line}:${e.httpMethod}:${e.route}`));
-      for (const ep of ecosystemDataflow.endpoints) {
-        const key = `${ep.file}:${ep.line}:${ep.httpMethod}:${ep.route}`;
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        semanticGraph.endpoints.push({
-          id: `df:${ep.file}:${ep.line}`,
-          file: ep.file,
-          line: ep.line,
-          method: ep.method,
-          route: ep.route,
-          httpMethod: ep.httpMethod,
-          kind: ep.kind as any,
-          language: ep.language === "csharp" ? "csharp" : ep.language === "python" ? "python" : ep.language === "javascript" ? "javascript" : "typescript",
-          framework: ep.framework,
-          attributes: [],
-          inheritedAttributes: [],
-          effectiveAuthorization: ep.effectiveAuthorization,
-          authEvidence: [],
-          parameters: [],
-          project: null,
-        });
+  if (!aiOnlyContinuation) {
+    try {
+      analysisIndex = buildRepositoryContextIndex(targetDir);
+      const graphFiles = analysisIndex.files.map((file) => ({ path: file.path, content: file.content }));
+      semanticGraph = buildSemanticProjectGraph(graphFiles);
+      const dotnetDataflow = analyzeDotnetDataflow(graphFiles);
+      const ecosystemDataflow = analyzeEcosystemDataflow(graphFiles);
+      // Normalize ecosystem dataflow endpoints into the semantic graph so that
+      // architecture/module stages receive the real endpoint metadata (21 endpoints)
+      // instead of the empty semantic-graph endpoint collection.
+      if (semanticGraph && ecosystemDataflow.endpoints) {
+        const existingKeys = new Set(semanticGraph.endpoints.map((e) => `${e.file}:${e.line}:${e.httpMethod}:${e.route}`));
+        for (const ep of ecosystemDataflow.endpoints) {
+          const key = `${ep.file}:${ep.line}:${ep.httpMethod}:${ep.route}`;
+          if (existingKeys.has(key)) continue;
+          existingKeys.add(key);
+          semanticGraph.endpoints.push({
+            id: `df:${ep.file}:${ep.line}`,
+            file: ep.file,
+            line: ep.line,
+            method: ep.method,
+            route: ep.route,
+            httpMethod: ep.httpMethod,
+            kind: ep.kind as any,
+            language: ep.language === "csharp" ? "csharp" : ep.language === "python" ? "python" : ep.language === "javascript" ? "javascript" : "typescript",
+            framework: ep.framework,
+            attributes: [],
+            inheritedAttributes: [],
+            effectiveAuthorization: ep.effectiveAuthorization,
+            authEvidence: [],
+            parameters: [],
+            project: null,
+          });
+        }
+        semanticGraph.stats.endpoints = semanticGraph.endpoints.length;
       }
-      semanticGraph.stats.endpoints = semanticGraph.endpoints.length;
+      dataflow = mergeDataflowResults(dotnetDataflow, ecosystemDataflow);
+      dependencyGraph = buildNuGetDependencyGraph(graphFiles);
+      dataflowFindings = dataflowFindingsToNormalized(targetDir, dataflow);
+      if (semanticGraph.stats.unresolvedRelationships > 0) {
+        limitations.push(`semantic project graph: ${semanticGraph.stats.relationships} relationship(s), ${semanticGraph.stats.resolvedRelationships} resolved, ${semanticGraph.stats.unresolvedRelationships} unresolved (kept explicit)`);
+      }
+      if (dataflow.findings.length > 0) {
+        limitations.push(`deterministic dataflow: ${dataflow.findings.length} evidence-backed finding(s), ${dataflow.assessments.filter((a) => a.status === "not-exploitable").length} guarded path assessment(s); no runtime proof`);
+      }
+      if (dependencyGraph.stats.unresolved > 0) {
+        limitations.push(`NuGet dependency graph: ${dependencyGraph.stats.unresolved} unresolved package/project reference(s); dependency presence does not prove exploitability`);
+      }
+    } catch (error) {
+      limitations.push(`semantic analysis stage failed: ${error instanceof Error ? error.message : String(error)}; source-text graph/dataflow results are unavailable for this run`);
     }
-    dataflow = mergeDataflowResults(dotnetDataflow, ecosystemDataflow);
-    dependencyGraph = buildNuGetDependencyGraph(graphFiles);
-    dataflowFindings = dataflowFindingsToNormalized(targetDir, dataflow);
-    if (semanticGraph.stats.unresolvedRelationships > 0) {
-      limitations.push(`semantic project graph: ${semanticGraph.stats.relationships} relationship(s), ${semanticGraph.stats.resolvedRelationships} resolved, ${semanticGraph.stats.unresolvedRelationships} unresolved (kept explicit)`);
+  } else {
+    // AI-only continuation reuses the deterministic evidence saved by the
+    // original run. No graph, dataflow or scanner work is repeated.
+    try {
+      semanticGraph = JSON.parse(readFileSync(join(preloadedJournal!.path, "semantic-graph.json"), "utf8")) as SemanticGraph;
+    } catch {
+      if (preloadedJournal!.meta.fingerprint.semanticGraphFingerprint) {
+        throw new Error("AI-only continuation blocked: saved semantic-graph.json is missing or unreadable");
+      }
     }
-    if (dataflow.findings.length > 0) {
-      limitations.push(`deterministic dataflow: ${dataflow.findings.length} evidence-backed finding(s), ${dataflow.assessments.filter((a) => a.status === "not-exploitable").length} guarded path assessment(s); no runtime proof`);
+    try {
+      dataflow = JSON.parse(readFileSync(join(preloadedJournal!.path, "dataflow.json"), "utf8")) as DataflowResult;
+    } catch {
+      dataflow = null;
     }
-    if (dependencyGraph.stats.unresolved > 0) {
-      limitations.push(`NuGet dependency graph: ${dependencyGraph.stats.unresolved} unresolved package/project reference(s); dependency presence does not prove exploitability`);
+    try {
+      dependencyGraph = JSON.parse(readFileSync(join(preloadedJournal!.path, "dependencies.json"), "utf8")) as NuGetDependencyGraph;
+    } catch {
+      if (preloadedJournal!.meta.fingerprint.dependencyGraphFingerprint) {
+        throw new Error("AI-only continuation blocked: saved dependencies.json is missing or unreadable");
+      }
     }
-  } catch (error) {
-    limitations.push(`semantic analysis stage failed: ${error instanceof Error ? error.message : String(error)}; source-text graph/dataflow results are unavailable for this run`);
+    limitations.push("AI-only continuation: deterministic scanners reuse the saved run; only AI stages run");
   }
 
   const selection = resolveEnginesForScan({ targetDir, profile, engines: options.engines ?? null });
@@ -414,11 +469,30 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
 
   if (options.resume) {
     if (!options.runId) throw new Error("resume needs an explicit --run-id");
-    const loaded = readJournal(options.runId, options.journalRoot);
+    const loaded = preloadedJournal ?? readJournal(options.runId, options.journalRoot);
     if (!loaded) throw new Error(`no local journal found for run ${options.runId}`);
-    const compatibility = checkResumeCompatibility(loaded, fingerprint, { allowSnapshotDrift: true });
+    if (aiOnlyContinuation) {
+      if (!["completed", "completed_with_warnings"].includes(loaded.meta.status)) {
+        throw new Error(`AI-only continuation requires a completed deterministic run; saved status is ${loaded.meta.status}`);
+      }
+      if (!options.skipNative && loaded.batches["native:rules"]?.status !== "completed") {
+        throw new Error("AI-only continuation requires a completed deterministic run; native:rules batch is not completed");
+      }
+      if (!existsSync(join(loaded.path, "canonical-findings.json"))) {
+        throw new Error("AI-only continuation requires the saved deterministic findings; canonical-findings.json is missing");
+      }
+    }
+    const compatibility = checkResumeCompatibility(loaded, fingerprint, {
+      allowSnapshotDrift: !aiOnlyContinuation,
+      allowAiActivation: aiOnlyContinuation,
+      aiDisabledConfigHash,
+      strictScanIdentity: aiOnlyContinuation,
+    });
     if (!compatibility.compatible) {
       throw new Error(`cannot resume run ${options.runId}: ${compatibility.reasons.join("; ")}`);
+    }
+    if (aiOnlyContinuation && !compatibility.aiOnlyActivation) {
+      throw new Error(`cannot resume run ${options.runId}: the saved run is not a deterministic configuration that can receive AI-only continuation`);
     }
     resumedBatches = new Set(compatibility.completedBatchIds);
     resumedBatchFindings = loaded.findingsByBatch;
@@ -500,10 +574,25 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
         ...loaded.meta,
         profile,
         updatedAt: new Date().toISOString(),
+        ...(aiOnlyContinuation ? { aiEnabled: aiRequested } : {}),
         ...(compatibility.snapshotChanged ? { fingerprint, commitSha } : {}),
       },
       loaded.events,
     );
+    if (aiOnlyContinuation) {
+      // Restore the original ledger when it exists; initialize it once with the
+      // exact limits and accepted AI config identity when it is still absent.
+      journal.restoreBudgetLedger(
+        journal.runId,
+        options.aiMaxInputTokens ?? 2_000_000,
+        options.aiMaxOutputTokens ?? 3_000,
+        {
+          configRevision: options.aiConfigRevision ?? null,
+          provider: options.aiProvider ?? null,
+          model: options.aiModel ?? null,
+        },
+      );
+    }
     journal.recordResume();
     limitations.push(`resumed run ${options.runId}: ${resumedBatches.size} completed batch(es) reused`);
   } else {
@@ -535,6 +624,9 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   ) => {
     const batch = emptyBatch(id, kind, tool);
     batches.push(batch);
+    if (aiOnlyContinuation && id !== "correlation:dedupe" && id !== "ai:review" && !resumedBatches.has(id)) {
+      throw new Error(`AI-only continuation blocked: deterministic batch ${id} is not completed in the saved run`);
+    }
     if (resumedBatches.has(id)) {
       const saved = resumedBatchFindings[id] ?? [];
       batch.status = "completed";
@@ -581,6 +673,10 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
   let filesScanned = 0;
   let nativeChecks = 0;
   let nativeSkippedFiles: Array<{ file: string; reason: string }> = [];
+  if (aiOnlyContinuation && savedSummary) {
+    filesScanned = typeof savedSummary.filesScanned === "number" ? savedSummary.filesScanned : 0;
+    nativeChecks = typeof savedSummary.nativeChecks === "number" ? savedSummary.nativeChecks : 0;
+  }
   if (!options.skipNative) {
     await runBatch("native:rules", "native", null, async () => {
       const native = await runNativeBatch(targetDir, toolRoot);
@@ -655,7 +751,9 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     }
   }
 
-  const toRun = runnable.filter((discovered) => !resumedBatches.has(`external:${discovered.descriptor.id}`));
+  const toRun = aiOnlyContinuation
+    ? []
+    : runnable.filter((discovered) => !resumedBatches.has(`external:${discovered.descriptor.id}`));
   const externalResults = await mapWithConcurrency(toRun, plan.serializeHeavy ? 1 : plan.limit, async (discovered) => {
     const id = discovered.descriptor.id;
     const batchId = `external:${id}`;
@@ -756,6 +854,36 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
       });
     }
   }
+  if (aiOnlyContinuation) {
+    // Never run an external scanner again. A tool that did not complete in the
+    // deterministic run keeps its saved status from summary.json.
+    for (const discovered of runnable) {
+      const id = `external:${discovered.descriptor.id}`;
+      if (resumedBatches.has(id)) continue;
+      const savedScanner = Array.isArray(savedSummary?.scanners)
+        ? savedSummary.scanners.find((entry: any) => entry?.tool === discovered.descriptor.id)
+        : null;
+      const status = savedScanner?.status === "ok" || savedScanner?.status === "no-findings"
+        ? "ok"
+        : savedScanner?.status === "failed"
+          ? "failed"
+          : "skipped";
+      externalResults.push({
+        batchId: id,
+        scannerResult: {
+          tool: discovered.descriptor.id,
+          status,
+          version: savedScanner?.version ?? discovered.version,
+          exitCode: savedScanner?.exitCode ?? null,
+          durationMs: savedScanner?.durationMs ?? 0,
+          invocation: savedScanner?.invocation ?? "(reused from local journal)",
+          findings: [],
+          error: savedScanner?.error ?? null,
+          warnings: savedScanner?.warnings ?? ["reused from the local journal"],
+        },
+      });
+    }
+  }
 
   for (const { batchId, scannerResult } of externalResults) {
     const batch = emptyBatch(batchId, "external", scannerResult.tool);
@@ -773,8 +901,10 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     batches.push(batch);
     scanners.push(scannerResult);
     allFindings.push(...scannerResult.findings);
-    if (batch.status === "completed") journal.completeBatch(batch, scannerResult.findings);
-    else journal.failBatch(batch);
+    if (!aiOnlyContinuation) {
+      if (batch.status === "completed") journal.completeBatch(batch, scannerResult.findings);
+      else journal.failBatch(batch);
+    }
     if (batch.status === "failed") {
       limitations.push(`${scannerResult.tool} failed: ${scannerResult.error ?? "unknown error"}`);
       for (const warning of scannerResult.warnings ?? []) limitations.push(warning);
@@ -846,7 +976,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
           dependencyGraph,
           commitSha,
           profile,
-          configHash: fingerprint.configHash,
+          configHash: aiOnlyContinuation ? preloadedJournal!.meta.fingerprint.configHash : fingerprint.configHash,
           journalRoot: options.journalRoot,
           persistStage: (stage) => journal.saveStage(stage),
           onProgress: (message) => options.onProgress?.({ batchId: "ai:review", status: "running", message }),
@@ -1091,7 +1221,7 @@ export async function runLocalScan(options: ScanOptions): Promise<ScanRunSummary
     profile,
     offline,
     aiEnabled: aiRequested,
-    fingerprint,
+    fingerprint: aiOnlyContinuation ? preloadedJournal!.meta.fingerprint : fingerprint,
     batches,
     scanners,
     filesScanned,
